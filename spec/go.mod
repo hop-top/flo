@@ -3,7 +3,7 @@ module hop.top/flo/spec
 go 1.27.4
 
 require (
-	cel.dev/cel-go v0.33.2
+	cel.dev/cel-go v0.33.4
 	gopkg.in/yaml.v3 v3.0.1
 	hop.top/vstar v1.0.0-alpha.1
 )
