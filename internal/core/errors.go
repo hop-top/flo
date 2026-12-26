@@ -131,6 +131,8 @@ const (
 	CodeNodeConflict          Code = "node_conflict" // two packs declare the same ns/name@N
 	CodeTriggerCASLost        Code = "trigger_cas_lost"
 	CodeApprovalAlreadyClosed Code = "approval_closed"
+	CodeKeyReused             Code = "idempotency_key_reused"
+	CodeTenantUnmanaged       Code = "tenant_unmanaged"    // a tenant the service did not create
 	CodeEpochStale            Code = "epoch_stale"         // an access set older than the one held (bos.access/v1)
 	CodeBaseEpochMismatch     Code = "base_epoch_mismatch" // a delta that does not apply to the one held
 )
@@ -139,6 +141,7 @@ const (
 const (
 	CodeGrantDenied     Code = "grant_denied"
 	CodeAdmissionDenied Code = "admission_denied"
+	CodeFlowRestricted  Code = "flow_restricted" // a step a service tenant may not run
 
 	CodeProviderRateLimited Code = "provider_rate_limited"
 	CodeEngineUnreachable   Code = "engine_unreachable"
@@ -179,10 +182,10 @@ func buildCodeTable() map[Code]codeInfo {
 		CodeSecretNotFound, CodeScopeUnknown)
 	set(ExitConflict, TransiencePermanent,
 		CodeFlowVersionConflict, CodeDraftStale, CodeDraftDryRunFailed, CodeGrantProvisioned, CodeFlowNotActive, CodeDuplicate,
-		CodeNodeConflict, CodeApprovalAlreadyClosed, CodeEpochStale, CodeBaseEpochMismatch)
+		CodeNodeConflict, CodeApprovalAlreadyClosed, CodeKeyReused, CodeTenantUnmanaged, CodeEpochStale, CodeBaseEpochMismatch)
 	// A lost race is worth one retry against fresh state.
 	set(ExitConflict, TransienceTransient, CodeRunStateConflict, CodeApprovalConflict, CodeTriggerCASLost)
-	set(ExitPermission, TransiencePermanent, CodeGrantDenied, CodeAdmissionDenied)
+	set(ExitPermission, TransiencePermanent, CodeGrantDenied, CodeAdmissionDenied, CodeFlowRestricted)
 	set(ExitTransient, TransienceTransient, CodeProviderRateLimited, CodeEngineUnreachable, CodeCheckUnavailable)
 	set(ExitAwaiting, TransienceTransient, CodeAwaitingApproval)
 	return t
