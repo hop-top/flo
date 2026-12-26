@@ -121,6 +121,16 @@ type Config struct {
 	// bos.DefaultPollEvery.
 	BosPollEvery time.Duration
 
+	// ActivationGate is GateTested (empty) or GateValidated.
+	ActivationGate string
+	// Platform is the installed pack whose actions the flows of service
+	// tenants may use; empty creates none.
+	Platform string
+	// RunsRetention is how long the finished runs of service tenants are
+	// kept; zero keeps them for ever. The runs of other tenants are never
+	// purged.
+	RunsRetention time.Duration
+
 	// Exec starts every process; HTTP sends every request of declared HTTP
 	// nodes and the eva check; Secrets resolves secret references. Nil takes
 	// the real implementation (kit sideeffect real; the environment).

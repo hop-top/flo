@@ -1,0 +1,17 @@
+node: platform/lead@1
+kind: http
+description: Read a lead.
+request:
+  method: GET
+  url: "{{ config.platform.url }}/leads/{{ in.lead }}"
+  auth: { secret: brand_key, scheme: bearer }
+response: { success: [200] }
+inputs:
+  lead: { type: string, required: true }
+outputs:
+  from: body
+  schema: { type: object }
+side_effect: read
+privacy: local
+capabilities: [lead.read]
+timeout: 30s

@@ -42,7 +42,7 @@ const (
 // policy lists, never widens them. The model matcher is that of the policy.
 var projectRules = &kitconfig.ProjectRules{
 	SecretKey: regexp.MustCompile(`(?i)secret|token|passw|credential|api[_-]?key|private[_-]?key|access[_-]?key`),
-	Forbidden: []string{"owner_profile", "engine_profile", "privacy.local_hosts", "bos", "jobs.retention"},
+	Forbidden: []string{"owner_profile", "engine_profile", "privacy.local_hosts", "bos", "jobs.retention", "runs.retention", "engine.activation_gate", "api"},
 	Narrow: []kitconfig.NarrowKey{
 		{Key: keyModelsDeny, Mode: kitconfig.Union},
 		{Key: keyModelsAllow, Mode: kitconfig.Intersect, Match: func(pattern, model string) bool {

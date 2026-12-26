@@ -1,0 +1,14 @@
+node: platform/once@1
+kind: http
+description: A write that is not safe to repeat.
+request:
+  method: POST
+  url: "{{ config.platform.url }}/once"
+inputs: {}
+outputs:
+  from: status
+  schema: { type: integer }
+side_effect: write-shared
+privacy: local
+capabilities: [notify.write]
+timeout: 5s

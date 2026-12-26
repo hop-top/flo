@@ -1,0 +1,20 @@
+node: platform/notify@1
+kind: http
+description: Tell the team about a lead.
+request:
+  method: POST
+  url: "{{ config.platform.url }}/notify"
+  json: { lead: "{{ in.lead }}" }
+  auth: { secret: brand_key, scheme: bearer }
+response: { success: [200] }
+inputs:
+  lead: { type: string, required: true }
+outputs:
+  from: body
+  schema: { type: object }
+side_effect: write-shared
+privacy: local
+idempotency_key: "notify/{{ in.lead }}"
+capabilities: [notify.write]
+timeout: 30s
+retry: { max_attempts: 3, backoff: 10ms }

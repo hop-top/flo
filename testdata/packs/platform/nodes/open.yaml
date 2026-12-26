@@ -1,0 +1,15 @@
+node: platform/open@1
+kind: http
+description: Calls the address its input names; a platform pack must not offer this.
+request:
+  method: GET
+  url: "{{ in.url }}"
+inputs:
+  url: { type: string, required: true }
+outputs:
+  from: status
+  schema: { type: integer }
+side_effect: read
+privacy: local
+capabilities: [lead.read]
+timeout: 5s

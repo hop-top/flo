@@ -5,6 +5,7 @@ import (
 	"os"
 	"time"
 
+	"hop.top/flo/internal/core"
 	"hop.top/flo/internal/jobs"
 	"hop.top/flo/internal/version"
 )
@@ -40,10 +41,46 @@ func (e *Engine) Serve(ctx context.Context) error {
 		return err
 	}
 	e.Config.Logger.Info("engine serving", "root", e.Config.Root, "tenant", e.Config.Tenant, "pollers", e.pollers())
+	e.ready.Store(true)
+	defer e.ready.Store(false)
 	if err := e.Worker.Serve(ctx); err != nil {
 		return err //nolint:wrapcheck // the worker's own error
 	}
 	e.Config.Logger.Info("engine stopped")
+	return nil
+}
+
+// Ready reports that Serve has finished its start-up pass and is claiming
+// jobs.
+func (e *Engine) Ready() bool { return e.ready.Load() }
+
+// startService brings the service tenants up to date: grants follow the
+// installed platform pack, and what is past its retention goes.
+func (e *Engine) startService(ctx context.Context, ts []core.TenantID) error {
+	if err := e.Store.Registry().SweepRemoved(); err != nil {
+		return err //nolint:wrapcheck // *core.Error
+	}
+	for _, t := range ts {
+		_, service, err := e.Policy(t)
+		if err != nil {
+			return err
+		}
+		if !service {
+			continue
+		}
+		if e.Config.Platform != "" {
+			caps, err := e.platformCapabilities()
+			if err != nil {
+				return err
+			}
+			if err := e.syncService(ctx, t, caps); err != nil {
+				return err
+			}
+		}
+		if _, err := e.PurgeRuns(ctx, t); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -72,6 +109,9 @@ func (e *Engine) startup(ctx context.Context) error {
 	ts, err := e.Services.Tenants.List(ctx)
 	if err != nil {
 		return err //nolint:wrapcheck // *core.Error
+	}
+	if err := e.startService(ctx, ts); err != nil {
+		return err
 	}
 	for _, t := range ts {
 		if err := e.Approvals.EnsurePoll(ctx, t); err != nil {

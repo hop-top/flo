@@ -80,6 +80,11 @@ func (e *Executor) loadPlan(ctx context.Context, run core.Run) (*plan, error) {
 	if err != nil {
 		return nil, core.Wrap(core.CodeInvalidFlow, err)
 	}
+	if e.cfg.Check != nil {
+		if err := e.cfg.Check(ctx, run.Tenant, f, steps, fv.Bundle); err != nil {
+			return nil, err
+		}
+	}
 	ef := *f
 	ef.Steps = steps
 	env, err := cel.EnvForFlow(&ef)

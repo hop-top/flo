@@ -5,11 +5,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 
 	"hop.top/kit/go/runtime/sideeffect"
 	"hop.top/kit/go/runtime/sideeffect/real"
 	"hop.top/kit/go/storage/secret"
 	"hop.top/kit/go/storage/secret/env"
+	secretfile "hop.top/kit/go/storage/secret/file"
 
 	"hop.top/flo/internal/access/admission"
 	"hop.top/flo/internal/access/grants"
@@ -70,6 +73,13 @@ type Engine struct {
 	liveHTTP   sideeffect.HTTP
 	// secretLog remembers the secrets nodes resolved, for a recording to scrub.
 	secretLog *secretLog
+
+	// serviceSecrets is the writable store of service tenants' secrets.
+	serviceSecrets secret.MutableStore
+	gates          gates
+	provision      sync.Mutex
+	purge          sync.Mutex // one purge at a time: each reads what the last left
+	ready          atomic.Bool
 }
 
 // Open assembles the engine over the data root. It creates the root, the
@@ -128,6 +138,8 @@ func (e *Engine) wire() error {
 	if cfg.Secrets != nil {
 		secrets = cfg.Secrets
 	}
+	e.serviceSecrets = secretfile.New(e.secretsDir(), nil)
+	secrets = tenantSecrets{reg: st.Registry(), service: e.serviceSecrets, other: secrets}
 	commands := command.NewRunner(exec)
 	// Every secret a node resolves goes through secretLog, the model keys of
 	// the generate node too, so a recording can scrub them.
@@ -222,26 +234,37 @@ func (e *Engine) wire() error {
 	e.Recordings = runrec.NewStore(e.Store.Registry().RunsDir)
 	e.DraftStore = builder.NewStore(e.Store.Registry().Dir)
 	gate := &testedGate{results: e.TestResults}
+	var activation core.ActivationGate = gate
+	validated := &validatedGate{}
+	switch cfg.ActivationGate {
+	case "", GateTested:
+	case GateValidated:
+		activation = validated
+	default:
+		return core.Errorf(core.CodeUsage, "activation gate %q: want %s or %s", cfg.ActivationGate, GateTested, GateValidated)
+	}
 	e.Services = &core.Services{
 		Clock: cfg.Clock, IDs: ids,
 		Tenants: st.Tenants, Runs: st.Runs, State: st.State, Flows: st.Flows, Approvals: st.Approvals,
 		GrantRows: st.Grants, Receipts: st.Receipts, Outputs: st.Outputs, Triggers: st.Triggers,
 		Jobs: e.Queue, Worker: e.Worker, Resumer: resumer, Groups: st.Groups, RunLog: e.RunLog,
 		Starter: starter, TrigSync: e.Calendar.Hook(e.Scheduler),
-		Dispatcher: dispatcher, Runner: recordingRunner{e: e, inner: placement.New(dispatcher)}, Nodes: e.Nodes.Registry, Builtins: builtins,
+		Dispatcher: dispatcher, Runner: guardedRunner{e: e, inner: recordingRunner{e: e, inner: placement.New(dispatcher)}}, Nodes: e.Nodes.Registry, Builtins: builtins,
 		Commands: commands, Checker: recordingChecker{e: e, inner: eva.New(httpc)}, Secrets: e.secretLog,
-		Grants: e.Grants, ApprovalSvc: e.Approvals, Admission: adm, Gate: gate, Tasks: tasks, Trust: trust,
+		Grants: e.Grants, ApprovalSvc: e.Approvals, Admission: adm, Gate: activation, Tasks: tasks, Trust: trust,
 	}
-	e.Executor = run.New(e.Services, run.Config{MaxParallel: cfg.MaxParallel, Config: cfg.ExprConfig})
-	e.Worker.Handle(core.JobRunAdvance, e.advance)
-	e.Scheduler.Register(e.Worker)
-	e.Calendar.Register(e.Worker)
-	e.Approvals.Register(e.Worker)
-	e.Pruner = &brief.Pruner{Outputs: st.Outputs, Jobs: e.Queue, Clock: cfg.Clock, Also: e.pruneRecordings}
-	e.Pruner.Register(e.Worker)
+	e.Executor = run.New(e.Services, run.Config{MaxParallel: cfg.MaxParallel, Config: cfg.ExprConfig, Check: e.checkPlan})
+	worker := gatedWorker{JobWorker: e.Worker, e: e}
+	worker.Handle(core.JobRunAdvance, e.advance)
+	e.Scheduler.Register(worker)
+	e.Calendar.Register(worker)
+	e.Approvals.Register(worker)
+	e.Pruner = &brief.Pruner{Outputs: st.Outputs, Jobs: e.Queue, Clock: cfg.Clock, Also: e.prune}
+	e.Pruner.Register(worker)
 	e.Flows = NewFlows(e.Services, e.Nodes)
 	e.Flows.localHosts = localHosts
-	gate.flows = e.Flows
+	e.Flows.policy = e.Policy
+	gate.flows, validated.flows = e.Flows, e.Flows
 	return nil
 }
 
@@ -249,6 +272,10 @@ func (e *Engine) wire() error {
 // the installed packs declare.
 func (e *Engine) seed(ctx context.Context) error {
 	cfg := e.Config
+	// A service tenant holds what ProvisionTenant gave it, never the wildcard.
+	if _, service, err := e.Policy(cfg.Tenant); err != nil || service {
+		return err
+	}
 	if cfg.Owner != "" && (cfg.Bos == nil || !cfg.Bos.NarrowOwner) {
 		if _, err := e.Grants.SeedOwner(ctx, cfg.Tenant, cfg.Owner); err != nil {
 			return err //nolint:wrapcheck // *core.Error

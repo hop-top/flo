@@ -325,6 +325,9 @@ func TestProjectConfigRefusesAuthorityKeys(t *testing.T) {
 		"owner_profile: x\n",
 		"bos:\n  bin: /tmp/x\n",
 		"jobs:\n  retention: 1s\n",
+		"runs:\n  retention: 1s\n",
+		"engine:\n  activation_gate: validated\n",
+		"api:\n  pack: evil\n",
 	} {
 		s := newSandbox(t)
 		s.project("proj", text)

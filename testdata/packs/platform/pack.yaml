@@ -1,0 +1,14 @@
+pack: platform
+version: 0.1.0
+description: Actions of a host platform, for the service API tests.
+config:
+  platform:
+    url:
+      type: string
+      description: Base URL of the platform's API, without a trailing slash.
+nodes:
+  - nodes/notify.yaml
+  - nodes/lead.yaml
+  - nodes/open.yaml
+  - nodes/once.yaml
+  - nodes/shell.yaml

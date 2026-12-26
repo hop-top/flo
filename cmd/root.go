@@ -68,6 +68,7 @@ func build(svc ServicesFunc, eng EngineFunc, real bool) *kitcli.Root {
 	addCapabilities(root)
 	addTrigger(root, svc)
 	addEngine(root, eng)
+	addAPI(root, eng)
 	addFlow(root, svc, eng)
 	return root
 }
