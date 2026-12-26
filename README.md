@@ -5,6 +5,60 @@ make build
 ./bin/flo status
 ```
 
+## Service API
+
+`flo api serve` runs the engine plus an HTTP API, for a host platform that
+installs ready-made flows for its customers and switches them on and off.
+It replaces `flo engine serve` for that data root. One process serves every
+tenant. Contract: [`docs/spec/service-api.yaml`](docs/spec/service-api.yaml)
+(OpenAPI 3.1).
+
+```sh
+cp -R my-platform-pack "$XDG_DATA_HOME/flo/packs/platform"
+export FLO_API_PACK=platform                      # the pack of the platform's actions
+export FLO_PACKS_PLATFORM_URL=http://10.0.0.7:3000 # read by its nodes as config.platform.url
+export FLO_API_TOKEN="$(openssl rand -hex 32)"
+flo api serve --listen 127.0.0.1:8787
+```
+
+| Setting | Default | |
+|---|---|---|
+| `--listen`, `api.listen` (`FLO_API_LISTEN`) | `127.0.0.1:8787` | loopback or private address, written out; no TLS |
+| `api.pack` (`FLO_API_PACK`) | none, required | installed pack holding the platform's actions |
+| `FLO_API_TOKEN` | none, required | at least 32 characters; else the file `<data root>/secrets/_service/api_token`; never read from a config file |
+| `engine.activation_gate` (`FLO_ENGINE_ACTIVATION_GATE`) | `validated` here, `tested` elsewhere | `tested`: a passing `flow test` of the version |
+| `runs.retention` (`FLO_RUNS_RETENTION`) | `2160h` here, `0` elsewhere | finished runs of service tenants older than this are deleted; `0` keeps them |
+| `jobs.retention` | `runs.retention` here | |
+
+`api`, `runs.retention` and `engine.activation_gate` cannot be set by a
+project config.
+
+**Service tenants.** A tenant made through the API is marked as such in its
+directory, and every `flo` process applies the mark. The API serves those
+tenants only; it never takes over one made by the CLI. Its secrets live in
+`<data root>/secrets/<tenant>/`, one file each, mode 0600, not encrypted, and
+are never read from the environment.
+
+**What its flows may hold.** Steps that use an action of the platform pack,
+with `when`, `for_each`, `repeat`, `retry`, manual, schedule and event
+triggers. Refused (`flow_restricted`), at apply and again when a run starts:
+`exec`, `agent`, `human`, sub-flows, `check`, calendar triggers, another
+`run_as`, built-in, bundle, plugin, command and other packs' nodes.
+
+**What a platform action must be.** An `http` node that declares `idempotent`
+or an `idempotency_key`, is not `irreversible` and asks no approval (so no
+`*.send`, `*.delete`, `*.publish` capability), and calls an origin found in
+the pack's configuration (`config.<pack>.*`); redirects are not followed.
+Give it `retry.max_attempts` of 2 or more: an action in flight when the
+process dies counts as an attempt.
+
+**Restart.** A killed process's runs are picked up once their claim expires
+(`engine.claim_ttl`, default 5m). Finished steps are not repeated; the
+interrupted one is sent again with the same `Idempotency-Key`.
+
+**Not offered.** Retrying a finished run, deleting a flow, webhook and
+calendar triggers, several replicas, TLS, metrics.
+
 ## Running flows
 
 State lives under `$XDG_DATA_HOME/flo`: one SQLite file per tenant, a shared
@@ -33,7 +87,8 @@ flo run cancel <run> --yes
 ```
 
 - `run create`: `--var name=value` (typed per the flow), `--var-file`,
-  `--idempotency-key` (same key, same run), `--trigger-file` (trigger payload; `-` reads it from stdin),
+  `--idempotency-key` (same key and same vars and trigger payload: same run;
+  same key with others: `idempotency_key_reused`, exit 4), `--trigger-file` (trigger payload; `-` reads it from stdin),
   `--version`, `--wait [--timeout]`. `--wait` needs a serving engine.
 - `flow test <flow>`: runs a stored version once in a sandbox (nothing reaches
   the real stores). Writes (`write-shared`, `irreversible`) are not executed:

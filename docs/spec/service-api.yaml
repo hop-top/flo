@@ -13,6 +13,9 @@ info:
     Every call but the two health probes needs
     `Authorization: Bearer <service token>`.
 
+    A flow may use actions of the platform pack only; anything else is
+    `flow_restricted`, at apply and again when a run starts.
+
     Request bodies are JSON (`Content-Type: application/json`), at most
     1 MiB; unknown fields are refused. Timestamps are RFC 3339, UTC.
 
@@ -151,6 +154,7 @@ paths:
       - { $ref: "#/components/parameters/flow" }
     post:
       summary: Stop new runs and triggers; runs already going continue
+      description: A version other than the active one is refused (`flow_version_conflict`).
       requestBody: { $ref: "#/components/requestBodies/Version" }
       responses:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/StateChange" } } } }
@@ -276,7 +280,7 @@ components:
         Error. 400 `usage`, `invalid_var`; 401 `unauthorized`; 403
         `grant_denied`; 404 `not_found`, `tenant_not_found`, `flow_not_found`,
         `run_not_found`; 405 `method_not_allowed`; 409 `tenant_unmanaged`,
-        `flow_not_active`, `idempotency_key_reused`; 413 `body_too_large`; 415
+        `flow_not_active`, `flow_version_conflict`, `idempotency_key_reused`; 413 `body_too_large`; 415
         `unsupported_media_type`; 422 `invalid_flow`, `flow_restricted` and
         other validation codes; 503 `unavailable`; 500 `internal`. 401 is
         answered before anything is looked up.
