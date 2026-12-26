@@ -64,9 +64,22 @@ func newRestricted(t *testing.T) *restricted {
 		t.Fatal(err)
 	}
 	copyTree(t, testdata("packs", "inbox"), filepath.Join(r.root, "packs", "inbox"))
+	// another installed pack, with an HTTP action of its own
+	other := filepath.Join(r.root, "packs", "other")
+	if err := os.MkdirAll(filepath.Join(other, "nodes"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"pack.yaml":       "pack: other\nversion: 0.1.0\nconfig: { other: { url: { type: string } } }\nnodes: [nodes/call.yaml]\n",
+		"nodes/call.yaml": strings.ReplaceAll(httpNode, "NODE", "other/call@1"),
+	} {
+		if err := os.WriteFile(filepath.Join(other, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	r.cfg = serve.Config{
 		Root: r.root, Owner: "op", NoSync: true, Platform: "platform", ActivationGate: serve.GateValidated, Exec: r.exec,
-		ExprConfig: map[string]any{"platform": map[string]any{"url": platform.URL}},
+		ExprConfig: map[string]any{"platform": map[string]any{"url": platform.URL}, "other": map[string]any{"url": platform.URL}},
 	}
 	r.open()
 	if _, err := r.eng.ProvisionTenant(bg, brand); err != nil {
@@ -107,6 +120,10 @@ const (
 	shellStep = "  - id: x\n    uses: platform/shell\n"
 )
 
+// httpNode is an HTTP action outside the platform pack.
+const httpNode = "node: NODE\nkind: http\nrequest: { method: GET, url: \"{{ config.other.url }}/other\" }\n" +
+	"inputs: {}\noutputs: { from: status, schema: { type: integer } }\nside_effect: read\nprivacy: local\ncapabilities: [lead.read]\n"
+
 // attempts are flows that try to get a process, code, an agent, a person or
 // an outside address past the restriction.
 var attempts = map[string]string{
@@ -118,6 +135,7 @@ var attempts = map[string]string{
 	"command in a repeat":  "steps:\n  - id: r\n    repeat: 2\n    steps:\n      - id: x\n        uses: platform/shell@1\n",
 	"skipped command":      "steps:\n  - id: x\n    uses: platform/shell@1\n    when: \"false\"\n",
 	"another pack's node":  "steps:\n  - id: x\n    uses: inbox/list@1\n",
+	"another pack's HTTP":  "steps:\n  - id: x\n    uses: other/call@1\n",
 	"built-in node":        "steps:\n  - id: x\n    uses: flo/dedupe@1\n    with: { items: [], key: \"{{ item }}\" }\n",
 	"model call":           "steps:\n  - id: x\n    uses: flo/ai.generate@1\n    with: { prompt: p@1, model: \"ollama://m\" }\n",
 	"agent step":           "steps:\n  - id: x\n    kind: agent\n    agent: coder\n",
@@ -164,6 +182,14 @@ func TestRestrictedAtApply(t *testing.T) {
 	src.Bundle = bundle
 	if _, err := r.apply(brand, "flo", src); !core.IsCode(err, core.CodeFlowRestricted) {
 		t.Errorf("bundle node: %v", err)
+	}
+	// an HTTP node in the bundle is not the platform's action either
+	web := strings.ReplaceAll(strings.ReplaceAll(httpNode, "NODE", "platform/notify@1"), "inputs: {}", "inputs: { lead: { type: string } }")
+	if err := os.WriteFile(filepath.Join(bundle, "nodes", "n.yaml"), []byte(web), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.apply(brand, "flo", src); !core.IsCode(err, core.CodeFlowRestricted) {
+		t.Errorf("bundle HTTP node: %v", err)
 	}
 	// the operator's tenant is not restricted
 	if _, err := r.apply(core.DefaultTenant, "op", doc("steps:\n"+execStep)); err != nil {

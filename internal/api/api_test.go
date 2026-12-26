@@ -451,3 +451,22 @@ func TestListenAddress(t *testing.T) {
 		}
 	}
 }
+
+// Pausing a version that is not the active one is refused: it would stop the
+// active version's triggers and leave it active.
+func TestPauseOfAnotherVersion(t *testing.T) {
+	r := newRig(t)
+	r.install("acme", welcome)
+	old := r.want(200, "GET", "/v1/tenants/acme/flows", nil).str("flows", 0, "live", "hash")
+	r.want(201, "POST", "/v1/tenants/acme/flows", map[string]any{"document": strings.Replace(welcome, "1.0.0", "1.1.0", 1)})
+	r.want(200, "POST", "/v1/tenants/acme/flows/welcome/activate", map[string]any{"version": "1.1.0"})
+	x := r.want(409, "POST", "/v1/tenants/acme/flows/welcome/pause", map[string]any{"version": old})
+	if x.code() != "flow_version_conflict" {
+		t.Fatalf("pause = %s", x.Raw)
+	}
+	sum := r.want(200, "GET", "/v1/tenants/acme/flows", nil)
+	if sum.str("flows", 0, "state") != "active" || sum.str("flows", 0, "live", "version") != "1.1.0" {
+		t.Fatalf("summary = %s", sum.Raw)
+	}
+	r.want(200, "POST", "/v1/tenants/acme/flows/welcome/pause", map[string]any{"version": "1.1.0"})
+}

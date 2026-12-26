@@ -92,3 +92,24 @@ func TestConcurrentStartsSameKey(t *testing.T) {
 		}
 	}
 }
+
+// A run stored but never queued (the queue failed after the store) is queued
+// by the retry, not left waiting for a restart.
+func TestStrictKeyQueuesAStuckRun(t *testing.T) {
+	f, ctx := setup(t, "")
+	first, err := f.Starter.Start(ctx, keyed(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, j := range f.Jobs.Pending(core.JobRunAdvance) {
+		if err := f.Jobs.Cancel(ctx, j.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := f.Starter.Start(ctx, keyed(nil)); err != nil {
+		t.Fatal(err)
+	}
+	if jobs := f.Jobs.Pending(core.JobRunAdvance); len(jobs) != 1 || jobs[0].Key != string(first.Run.ID) {
+		t.Fatalf("jobs = %+v", jobs)
+	}
+}
