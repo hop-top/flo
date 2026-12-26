@@ -172,6 +172,11 @@ type StartRequest struct {
 	Trigger TriggerInfo
 	// IdemKey is the run key: a second start with it returns the first run.
 	IdemKey string
+	// StrictKey refuses (idempotency_key_reused) an IdemKey that already has
+	// a run made with other vars or trigger, and answers a repeat with its run
+	// whatever became of the flow since. Callers that pass a key on a user's
+	// behalf set it; triggers, whose key alone names the occurrence, do not.
+	StrictKey bool
 	// StartedBy is the calling profile.
 	StartedBy string
 	// Record asks the engine to record the run's exec and HTTP traffic for

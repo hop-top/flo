@@ -3,8 +3,10 @@ package core
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"hop.top/kit/go/runtime/bus"
@@ -25,10 +27,13 @@ type StarterDeps struct {
 	RunLog RunLog
 }
 
-type starter struct{ StarterDeps }
+type starter struct {
+	StarterDeps
+	keys keyLocks
+}
 
 // NewStarter returns the Starter over the given ports.
-func NewStarter(d StarterDeps) Starter { return &starter{d} }
+func NewStarter(d StarterDeps) Starter { return &starter{StarterDeps: d} }
 
 // AdvanceJob returns the run.advance job of a run: one per run, keyed by its
 // id so a second request while one is pending changes nothing (D2).
@@ -57,11 +62,28 @@ func (s *starter) Start(ctx context.Context, req StartRequest) (StartResult, err
 	if err := RequireTenant(req.Tenant); err != nil {
 		return StartResult{}, err
 	}
+	if req.Trigger.Kind == "" {
+		req.Trigger.Kind = specrun.TriggerManual
+	}
+	if req.IdemKey != "" {
+		// Starts with one key take turns: the second must find the first's
+		// run, not lose to it for the group's slot.
+		defer s.keys.lock(string(req.Tenant) + "\x00" + req.Flow + "\x00" + req.IdemKey)()
+		if req.StrictKey {
+			// The key answers before the flow is looked at: a repeat gets
+			// its run even when the flow was paused since.
+			if r, ok, err := s.Runs.LookupIdem(ctx, req.Tenant, req.Flow, req.IdemKey); err != nil {
+				return StartResult{}, err //nolint:wrapcheck // port error passes through
+			} else if ok {
+				return s.repeat(ctx, req, r)
+			}
+		}
+	}
 	fv, err := s.version(ctx, req)
 	if err != nil {
 		return StartResult{}, err
 	}
-	if req.IdemKey != "" {
+	if req.IdemKey != "" && !req.StrictKey {
 		if r, ok, err := s.Runs.LookupIdem(ctx, req.Tenant, fv.Name, req.IdemKey); err != nil {
 			return StartResult{}, err //nolint:wrapcheck // port error passes through
 		} else if ok {
@@ -75,9 +97,6 @@ func (s *starter) Start(ctx context.Context, req StartRequest) (StartResult, err
 	set, err := specrun.Decode(f)
 	if err != nil {
 		return StartResult{}, Wrap(CodeInvalidFlow, err)
-	}
-	if req.Trigger.Kind == "" {
-		req.Trigger.Kind = specrun.TriggerManual
 	}
 	now := s.Clock.Now()
 	if req.Trigger.At.IsZero() {
@@ -113,6 +132,9 @@ func (s *starter) Start(ctx context.Context, req StartRequest) (StartResult, err
 	}
 	if !created {
 		_ = s.Groups.Abandon(ctx, req.Tenant, group, id)
+		if req.StrictKey {
+			return s.repeat(ctx, req, run) // another process made it meanwhile
+		}
 		return StartResult{Run: run}, nil
 	}
 	res := StartResult{Run: run, Created: true, Queued: dec.Action == GroupQueue, Cancelled: dec.Cancel}
@@ -204,4 +226,94 @@ func (s *starter) emit(ctx context.Context, run Run, topic bus.Topic) {
 		Hash: run.Flow.Hash, Status: run.Status, Trigger: run.Trigger.Kind,
 	})
 	_ = s.RunLog.Emit(ctx, run.Tenant, run.ID, ev)
+}
+
+// repeat answers a strict start whose key already has a run: that run when the
+// inputs are the same, idempotency_key_reused when they are not. A run stored
+// but never queued (the queue failed after the store) is queued again.
+func (s *starter) repeat(ctx context.Context, req StartRequest, run Run) (StartResult, error) {
+	if err := CheckRepeat(req, run); err != nil {
+		return StartResult{}, err
+	}
+	if run.Status == RunQueued && run.Admitted {
+		if _, err := s.Jobs.Enqueue(ctx, AdvanceJob(run.Tenant, run.ID, nil)); err != nil {
+			return StartResult{}, err //nolint:wrapcheck // port error passes through
+		}
+	}
+	return StartResult{Run: run}, nil
+}
+
+// CheckRepeat refuses (idempotency_key_reused) a request whose key belongs to
+// a run made with other inputs.
+func CheckRepeat(req StartRequest, run Run) error {
+	same, err := sameInputs(req, run)
+	if err != nil || same {
+		return err
+	}
+	return Errorf(CodeKeyReused, "key %q already started %s with other inputs", req.IdemKey, run.ID).
+		WithDetail("run", string(run.ID)).WithSuggestion("use a new idempotency key for new inputs")
+}
+
+// sameInputs compares what the caller gave: vars and the trigger's kind,
+// event id and payload. The version is not an input (a repeat after the flow
+// changed is still a repeat), nor is the time.
+func sameInputs(req StartRequest, run Run) (bool, error) {
+	digest := func(vars map[string]any, t TriggerInfo) ([]byte, error) {
+		in := map[string]any{"kind": string(t.Kind), "event_id": t.EventID}
+		if len(vars) > 0 {
+			in["vars"] = vars
+		}
+		if len(t.Payload) > 0 {
+			in["payload"] = t.Payload
+		}
+		v, err := NormalizeJSON(in)
+		if err != nil {
+			return nil, Wrap(CodeInputInvalid, err)
+		}
+		return json.Marshal(v)
+	}
+	a, err := digest(req.Vars, req.Trigger)
+	if err != nil {
+		return false, err
+	}
+	b, err := digest(run.Vars, run.Trigger)
+	if err != nil {
+		return false, err
+	}
+	return bytes.Equal(a, b), nil
+}
+
+// keyLocks is a lock per key, dropped when nobody holds or waits for it.
+type keyLocks struct {
+	mu sync.Mutex
+	m  map[string]*keyLock
+}
+
+type keyLock struct {
+	sync.Mutex
+	users int
+}
+
+// lock takes the lock of key and returns its release.
+func (k *keyLocks) lock(key string) func() {
+	k.mu.Lock()
+	if k.m == nil {
+		k.m = map[string]*keyLock{}
+	}
+	l := k.m[key]
+	if l == nil {
+		l = &keyLock{}
+		k.m[key] = l
+	}
+	l.users++
+	k.mu.Unlock()
+	l.Lock()
+	return func() {
+		l.Unlock()
+		k.mu.Lock()
+		if l.users--; l.users == 0 {
+			delete(k.m, key)
+		}
+		k.mu.Unlock()
+	}
 }

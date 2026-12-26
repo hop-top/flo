@@ -271,7 +271,7 @@ func runCreate(cmd *cobra.Command, root *kitcli.Root, svc ServicesFunc, alive fu
 		}
 	}
 	var res core.StartResult
-	if existing, ok, err := lookupKey(ctx, s, tenant, a, caller); err != nil {
+	if existing, ok, err := lookupKey(ctx, s, tenant, a, provided, payload); err != nil {
 		return err
 	} else if ok {
 		res = core.StartResult{Run: existing}
@@ -359,12 +359,33 @@ func failureErr(r core.Run) error {
 }
 
 // lookupKey finds the run an idempotency key already made, before anything
-// else is checked: a repeat of a request that succeeded returns its run.
-func lookupKey(ctx context.Context, s *core.Services, tenant core.TenantID, a createArgs, _ string) (core.Run, bool, error) {
+// else is checked: a repeat of a request that succeeded returns its run. The
+// key with other inputs is refused. Vars are bound as the run's own version
+// types them.
+func lookupKey(ctx context.Context, s *core.Services, tenant core.TenantID, a createArgs, provided map[string]string, payload map[string]any) (core.Run, bool, error) {
 	if a.key == "" {
 		return core.Run{}, false, nil
 	}
-	return s.Runs.LookupIdem(ctx, tenant, a.flow, a.key) //nolint:wrapcheck // *core.Error
+	r, ok, err := s.Runs.LookupIdem(ctx, tenant, a.flow, a.key)
+	if err != nil || !ok {
+		return r, ok, err //nolint:wrapcheck // *core.Error
+	}
+	fv, err := s.Flows.GetVersion(ctx, tenant, a.flow, r.Flow.Hash)
+	if err != nil {
+		return core.Run{}, false, err //nolint:wrapcheck // *core.Error
+	}
+	f, err := cel.ParseFlow(bytes.NewReader(fv.Source), fv.Name+".yaml")
+	if err != nil {
+		return core.Run{}, false, core.Wrap(core.CodeInvalidFlow, err)
+	}
+	vars, err := specrun.ResolveVars(f, provided)
+	if err != nil {
+		return core.Run{}, false, core.Wrap(core.CodeInvalidVar, err).WithSuggestion("--var name=value, typed per the flow's vars")
+	}
+	err = core.CheckRepeat(core.StartRequest{
+		Vars: vars, IdemKey: a.key, Trigger: core.TriggerInfo{Kind: specrun.TriggerManual, Payload: payload},
+	}, r)
+	return r, err == nil, err
 }
 
 // startRequest resolves the flow version, binds the vars to their declared
@@ -402,7 +423,7 @@ func startRequest(ctx context.Context, s *core.Services, tenant core.TenantID, c
 	}
 	return core.StartRequest{
 		Tenant: tenant, Flow: a.flow, Version: fv.Hash, Vars: vars,
-		Trigger: core.TriggerInfo{Kind: specrun.TriggerManual, Payload: payload}, IdemKey: a.key, StartedBy: caller, Record: a.record,
+		Trigger: core.TriggerInfo{Kind: specrun.TriggerManual, Payload: payload}, IdemKey: a.key, StrictKey: true, StartedBy: caller, Record: a.record,
 	}, nil
 }
 
