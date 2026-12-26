@@ -1,0 +1,430 @@
+openapi: 3.1.0
+info:
+  title: flo service API
+  version: 0.1.0
+  license: { name: MIT }
+  description: |
+    HTTP API of `flo api serve`, for a host platform that installs ready-made
+    flows for its customers. One process serves every tenant. Each call names
+    its tenant in the path and reaches that tenant's data only.
+
+    Private network only. No TLS: terminate it in front, if at all.
+
+    Every call but the two health probes needs
+    `Authorization: Bearer <service token>`.
+
+    Request bodies are JSON (`Content-Type: application/json`), at most
+    1 MiB; unknown fields are refused. Timestamps are RFC 3339, UTC.
+
+    Ids: tenant `^[a-z0-9][a-z0-9_-]{0,62}$`; flow name
+    `^[a-z0-9][a-z0-9-]*$` (at most 128); run `run_` and 26 base32 characters;
+    step record `stp_` and 26; flow version hash 64 hex characters; secret
+    name `^[a-z0-9][a-z0-9_-]{0,63}$`.
+
+servers: [{ url: "http://127.0.0.1:8787" }]
+security: [{ serviceToken: [] }]
+
+paths:
+  /healthz:
+    get:
+      summary: Liveness
+      security: []
+      responses: { "200": { $ref: "#/components/responses/Health" } }
+  /readyz:
+    get:
+      summary: Readiness (the engine has finished starting and is claiming jobs)
+      security: []
+      responses:
+        "200": { $ref: "#/components/responses/Health" }
+        "503": { $ref: "#/components/responses/Health" }
+
+  /v1/tenants/{tenant}:
+    parameters: [{ $ref: "#/components/parameters/tenant" }]
+    put:
+      summary: Create a tenant and seed its grants; idempotent
+      description: |
+        The tenant holds the capabilities of the platform pack's actions and
+        nothing else. Calling again re-seeds them (after a pack upgrade).
+        A tenant of the same data root that was not made by this API is
+        never taken over (`tenant_unmanaged`).
+      responses:
+        "200": { description: Existed, content: { application/json: { schema: { $ref: "#/components/schemas/Tenant" } } } }
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Tenant" } } } }
+        "400": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+    get:
+      summary: The tenant
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Tenant" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      summary: Purge the tenant (flows, runs, logs, jobs, secrets, files)
+      description: |
+        Running steps of the tenant are interrupted. Irreversible. A repeat
+        answers 204.
+      responses:
+        "204": { description: Gone }
+        "409": { $ref: "#/components/responses/Error" }
+
+  /v1/tenants/{tenant}/secrets/{name}:
+    parameters:
+      - { $ref: "#/components/parameters/tenant" }
+      - { name: name, in: path, required: true, schema: { type: string, pattern: "^[a-z0-9][a-z0-9_-]{0,63}$" } }
+    put:
+      summary: Set a secret the platform actions use; write only
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [value]
+              properties: { value: { type: string, minLength: 1, maxLength: 8192 } }
+      responses:
+        "204": { description: Stored }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      summary: Delete a secret; a missing one is not an error
+      responses:
+        "204": { description: Deleted }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /v1/tenants/{tenant}/flows:
+    parameters: [{ $ref: "#/components/parameters/tenant" }]
+    post:
+      summary: Apply a flow document
+      description: |
+        Validates, checks the restricted-flow rules and grants, and stores a
+        new version (state `draft`) when the bytes are new. The same bytes are
+        the same version. Applying does not activate.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [document]
+              properties:
+                document: { type: string, maxLength: 262144, description: "flow.yaml, YAML or JSON text" }
+      responses:
+        "200": { description: Version already stored, content: { application/json: { schema: { $ref: "#/components/schemas/Applied" } } } }
+        "201": { description: New version, content: { application/json: { schema: { $ref: "#/components/schemas/Applied" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+    get:
+      summary: Summaries of the tenant's flows, all or the named ones
+      parameters:
+        - { name: name, in: query, explode: true, schema: { type: array, maxItems: 50, items: { type: string } } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [flows, missing]
+                properties:
+                  flows: { type: array, items: { $ref: "#/components/schemas/Flow" } }
+                  missing: { type: array, items: { type: string }, description: "asked names the tenant does not have" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /v1/tenants/{tenant}/flows/{flow}/activate:
+    parameters:
+      - { $ref: "#/components/parameters/tenant" }
+      - { $ref: "#/components/parameters/flow" }
+    post:
+      summary: Make a version the one new runs start on; idempotent
+      requestBody: { $ref: "#/components/requestBodies/Version" }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/StateChange" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+
+  /v1/tenants/{tenant}/flows/{flow}/pause:
+    parameters:
+      - { $ref: "#/components/parameters/tenant" }
+      - { $ref: "#/components/parameters/flow" }
+    post:
+      summary: Stop new runs and triggers; runs already going continue
+      requestBody: { $ref: "#/components/requestBodies/Version" }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/StateChange" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+
+  /v1/tenants/{tenant}/flows/{flow}/runs:
+    parameters:
+      - { $ref: "#/components/parameters/tenant" }
+      - { $ref: "#/components/parameters/flow" }
+    post:
+      summary: Start a run of the active version
+      description: |
+        `idempotency_key` is required. The same key with the same inputs
+        (`vars`, `trigger.kind`, `trigger.event_id`, `trigger.payload`)
+        returns the first run, also after the flow was paused or changed.
+        The same key with other inputs is refused
+        (`idempotency_key_reused`). Keys are per tenant and flow, and are
+        forgotten when the run is purged.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [idempotency_key]
+              properties:
+                idempotency_key: { type: string, minLength: 1, maxLength: 200 }
+                vars: { type: object, description: "the flow's vars, as JSON values" }
+                trigger:
+                  type: object
+                  additionalProperties: false
+                  properties:
+                    kind: { type: string, enum: [manual, event], default: manual }
+                    event_id: { type: string, maxLength: 200 }
+                    payload: { type: object, description: "read by the flow as trigger.<key>" }
+      responses:
+        "200":
+          description: The key already had a run, or the flow's overlap rule skipped this start
+          content: { application/json: { schema: { $ref: "#/components/schemas/Started" } } }
+        "201":
+          description: Run created
+          content: { application/json: { schema: { $ref: "#/components/schemas/Started" } } }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+
+  /v1/tenants/{tenant}/runs:
+    parameters: [{ $ref: "#/components/parameters/tenant" }]
+    get:
+      summary: Runs, newest first
+      parameters:
+        - { name: flow, in: query, schema: { type: string } }
+        - { name: status, in: query, explode: true, schema: { type: array, items: { $ref: "#/components/schemas/RunStatus" } } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+        - name: cursor
+          in: query
+          description: |
+            `next_cursor` of the previous page, sent with the same filters.
+            Opaque. New runs and purged runs never make a page repeat or skip
+            a run.
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [runs, next_cursor]
+                properties:
+                  runs: { type: array, items: { $ref: "#/components/schemas/Run" } }
+                  next_cursor: { type: [string, "null"], description: "null on the last page" }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /v1/tenants/{tenant}/runs/{run}:
+    parameters:
+      - { $ref: "#/components/parameters/tenant" }
+      - { $ref: "#/components/parameters/run" }
+    get:
+      summary: One run with its steps
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/RunDetail" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /v1/tenants/{tenant}/runs/{run}/cancel:
+    parameters:
+      - { $ref: "#/components/parameters/tenant" }
+      - { $ref: "#/components/parameters/run" }
+    post:
+      summary: Ask a run to stop; idempotent, a finished run is unchanged
+      responses:
+        "200": { description: The run as it stands, content: { application/json: { schema: { $ref: "#/components/schemas/Run" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+
+components:
+  securitySchemes:
+    serviceToken: { type: http, scheme: bearer }
+  parameters:
+    tenant: { name: tenant, in: path, required: true, schema: { type: string, pattern: "^[a-z0-9][a-z0-9_-]{0,62}$" } }
+    flow: { name: flow, in: path, required: true, schema: { type: string, pattern: "^[a-z0-9][a-z0-9-]*$", maxLength: 128 } }
+    run: { name: run, in: path, required: true, schema: { type: string, pattern: "^run_[0-9a-z]{26}$" } }
+  requestBodies:
+    Version:
+      required: false
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            properties:
+              version: { type: string, description: "version hash or document version; empty: activate takes the newest, pause the live one" }
+  responses:
+    Health:
+      description: Probe verdict
+      content:
+        application/json:
+          schema: { type: object, required: [status], properties: { status: { type: string, enum: [ok, unavailable] } } }
+    Error:
+      description: |
+        Error. 400 `usage`, `invalid_var`; 401 `unauthorized`; 403
+        `grant_denied`; 404 `not_found`, `tenant_not_found`, `flow_not_found`,
+        `run_not_found`; 405 `method_not_allowed`; 409 `tenant_unmanaged`,
+        `flow_not_active`, `idempotency_key_reused`; 413 `body_too_large`; 415
+        `unsupported_media_type`; 422 `invalid_flow`, `flow_restricted` and
+        other validation codes; 503 `unavailable`; 500 `internal`. 401 is
+        answered before anything is looked up.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, class]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            class: { type: string, enum: [transient, permanent, unknown], description: "transient: the same call may succeed later" }
+            issues: { type: array, items: { $ref: "#/components/schemas/Issue" }, description: "validation findings" }
+    Issue:
+      type: object
+      properties:
+        rule: { type: string }
+        code: { type: string }
+        severity: { type: string, enum: [error, warning] }
+        step: { type: string }
+        field: { type: string }
+        message: { type: string }
+    Tenant:
+      type: object
+      required: [tenant, created, capabilities]
+      properties:
+        tenant: { type: string }
+        created: { type: boolean }
+        capabilities: { type: array, items: { type: string } }
+    Version:
+      type: object
+      required: [hash, version, state, created_at]
+      properties:
+        hash: { type: string }
+        version: { type: string, description: "the document's own version" }
+        state: { type: string, enum: [draft, active, paused, retired] }
+        created_at: { type: string, format: date-time }
+    Applied:
+      type: object
+      required: [flow, version, created, warnings]
+      properties:
+        flow: { type: string }
+        version: { $ref: "#/components/schemas/Version" }
+        created: { type: boolean }
+        warnings: { type: array, items: { $ref: "#/components/schemas/Issue" } }
+    Flow:
+      type: object
+      required: [name, state, latest, live, triggers, actions]
+      properties:
+        name: { type: string }
+        state:
+          type: string
+          enum: [active, paused, draft]
+          description: "active: a version is active; paused: one was paused and none is active; draft: never activated"
+        latest: { $ref: "#/components/schemas/Version" }
+        live:
+          oneOf: [{ $ref: "#/components/schemas/Version" }, { type: "null" }]
+          description: the active version, else the paused one, else null
+        triggers: { type: array, items: { type: string }, description: "trigger kinds of the live version, else the latest" }
+        actions: { type: array, items: { type: string }, description: "action types of that version, e.g. platform/notify@1" }
+    StateChange:
+      type: object
+      required: [flow, changed]
+      properties:
+        flow: { $ref: "#/components/schemas/Flow" }
+        changed: { type: boolean }
+    Started:
+      type: object
+      required: [run, created, skipped]
+      properties:
+        run: { oneOf: [{ $ref: "#/components/schemas/Run" }, { type: "null" }], description: "null only when skipped" }
+        created: { type: boolean }
+        skipped:
+          type: boolean
+          description: the flow's concurrency rule refused the start; no run exists and the key is unused
+    RunStatus:
+      type: string
+      enum: [queued, running, awaiting_approval, succeeded, failed, cancelled]
+      description: "awaiting_approval cannot happen to a flow this API accepts"
+    Failure:
+      type: object
+      required: [code, class, message]
+      properties:
+        code:
+          type: string
+          description: |
+            Stable code. Seen on service flows: `run_failed` (the action
+            answered with an error status), `timeout`,
+            `provider_rate_limited`, `output_invalid`, `input_invalid`,
+            `node_reported_failure`, `secret_not_found`, `grant_denied`,
+            `admission_denied`, `flow_restricted`, `eval_error`,
+            `unresolved_ref`, `budget_exceeded`, `state_too_large`,
+            `node_not_found`, `invalid_flow`, `run_cancelled`, `internal`.
+            Treat an unknown code as a general failure.
+        class: { type: string, enum: [transient, permanent, unknown] }
+        message: { type: string }
+        step: { type: string, description: "failing step id, when one step is to blame" }
+    Run:
+      type: object
+      required: [id, flow, status, trigger, created_at, updated_at, cancel_requested, retry_possible]
+      properties:
+        id: { type: string }
+        flow:
+          type: object
+          required: [name, version, hash]
+          properties: { name: { type: string }, version: { type: string }, hash: { type: string } }
+        status: { $ref: "#/components/schemas/RunStatus" }
+        trigger:
+          type: object
+          required: [kind, at]
+          properties:
+            kind: { type: string, enum: [manual, event, schedule] }
+            event_id: { type: string }
+            at: { type: string, format: date-time }
+        idempotency_key: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        started_at: { type: [string, "null"], format: date-time }
+        finished_at: { type: [string, "null"], format: date-time }
+        cancel_requested: { type: boolean }
+        failure: { oneOf: [{ $ref: "#/components/schemas/Failure" }, { type: "null" }] }
+        retry_possible:
+          type: boolean
+          description: whether this run can be retried; always false, flo has no retry of a finished run
+    RunDetail:
+      allOf:
+        - { $ref: "#/components/schemas/Run" }
+        - type: object
+          required: [steps]
+          properties:
+            steps: { type: array, items: { $ref: "#/components/schemas/Step" } }
+    Step:
+      type: object
+      required: [id, step, status, attempts]
+      properties:
+        id: { type: string }
+        step: { type: string }
+        index: { type: integer, description: "element of a for_each step" }
+        action: { type: string }
+        status: { type: string, enum: [pending, running, waiting, succeeded, failed, skipped, cancelled] }
+        reason: { type: string, description: "why skipped, waiting or cancelled" }
+        attempts: { type: integer }
+        started_at: { type: [string, "null"], format: date-time }
+        finished_at: { type: [string, "null"], format: date-time }
+        failure: { oneOf: [{ $ref: "#/components/schemas/Failure" }, { type: "null" }] }
