@@ -140,6 +140,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		write(w, http.StatusUnauthorized, problem("unauthorized", "a valid service token is required", core.TransiencePermanent))
 		return
 	}
+	// Start-up walks the tenants without their gates: nothing is served
+	// until it is over.
+	if !s.eng.Ready() {
+		write(w, http.StatusServiceUnavailable, problem("unavailable", "the engine is starting", core.TransienceTransient))
+		return
+	}
 	select {
 	case s.slots <- struct{}{}:
 		defer func() { <-s.slots }()
@@ -223,16 +229,6 @@ type errStatus struct {
 
 func (e *errStatus) Error() string { return e.code + ": " + e.msg }
 
-// validation is a refused flow document: the first error's code and every
-// finding.
-type validation struct {
-	err    error
-	issues []serve.Issue
-}
-
-func (v *validation) Error() string { return v.err.Error() }
-func (v *validation) Unwrap() error { return v.err }
-
 func (s *Server) failure(err error) (int, errorBody) {
 	var es *errStatus
 	if errors.As(err, &es) {
@@ -251,9 +247,9 @@ func (s *Server) failure(err error) (int, errorBody) {
 		return http.StatusInternalServerError, problem("internal", "internal error", core.TransienceUnknown)
 	}
 	body := problem(string(ce.Code), ce.Message, ce.Class())
-	var v *validation
-	if errors.As(err, &v) {
-		body.Error.Issues = v.issues
+	// A refused flow document carries every finding.
+	if issues, ok := ce.Detail["issues"].([]serve.Issue); ok {
+		body.Error.Issues = issues
 		return http.StatusUnprocessableEntity, body
 	}
 	switch {
@@ -301,6 +297,7 @@ func decode(r *http.Request, v any, optional bool) error {
 	}
 	d := json.NewDecoder(strings.NewReader(string(raw)))
 	d.DisallowUnknownFields()
+	d.UseNumber() // a large integer keeps its digits
 	if err := d.Decode(v); err != nil {
 		return core.Errorf(core.CodeUsage, "request body: %v", err)
 	}

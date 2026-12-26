@@ -4,8 +4,10 @@ package api_test
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -469,4 +471,65 @@ func TestPauseOfAnotherVersion(t *testing.T) {
 		t.Fatalf("summary = %s", sum.Raw)
 	}
 	r.want(200, "POST", "/v1/tenants/acme/flows/welcome/pause", map[string]any{"version": "1.1.0"})
+}
+
+// Until the engine has finished starting, nothing of a tenant is touched.
+func TestNotServedBeforeReady(t *testing.T) {
+	eng, err := serve.Open(t.Context(), serve.Config{Root: t.TempDir(), NoSync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close(t.Context()) }()
+	s, err := api.New(eng, token, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{"PUT", "DELETE", "GET"} {
+		req := httptest.NewRequest(method, "/v1/tenants/acme", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, req)
+		if w.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s = %d %s", method, w.Code, w.Body)
+		}
+	}
+}
+
+func TestLargeIntegersKeepTheirDigits(t *testing.T) {
+	r := newRig(t)
+	r.install("acme", welcome)
+	post := func(n string) resp {
+		return r.raw("POST", "/v1/tenants/acme/flows/welcome/runs", "Bearer "+token, "application/json",
+			`{"idempotency_key":"e1","trigger":{"payload":{"lead":"l1","n":`+n+`}}}`)
+	}
+	first := post("9007199254740993")
+	if first.Status != 201 {
+		t.Fatal(first.Raw)
+	}
+	if x := post("9007199254740992"); x.Status != 409 {
+		t.Fatalf("another number with the key = %d %s", x.Status, x.Raw)
+	}
+	run, err := r.eng.Services.Runs.GetRun(t.Context(), "acme", core.RunID(first.str("run", "id")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(run.Trigger.Payload["n"]); got != "9007199254740993" {
+		t.Fatalf("stored %s", got)
+	}
+}
+
+// A version that no longer validates answers 422 with its findings.
+func TestActivateInvalidVersion(t *testing.T) {
+	r := newRig(t)
+	r.want(201, "PUT", "/v1/tenants/acme", nil)
+	src := "flow: gone\nversion: 1.0.0\nsteps:\n  - id: a\n    uses: platform/removed@1\n"
+	if _, _, err := r.eng.Services.Flows.PutVersion(t.Context(), core.NewFlowVersion{
+		Tenant: "acme", Name: "gone", Version: "1.0.0", Hash: strings.Repeat("a", 64), Source: []byte(src),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	x := r.want(422, "POST", "/v1/tenants/acme/flows/gone/activate", nil)
+	if len(x.list("error", "issues")) == 0 {
+		t.Fatalf("no findings: %s", x.Raw)
+	}
 }

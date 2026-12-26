@@ -84,35 +84,40 @@ var runTables = []string{
 	`DELETE FROM runs WHERE id = ?`,
 }
 
-// PurgeRuns deletes the runs that finished before cutoff, with everything
-// stored under them, and the trigger fires recorded before it. It returns the
-// deleted run ids, for the caller to remove their logs and jobs. Unfinished
-// runs are kept whatever their age.
-func (s *Store) PurgeRuns(ctx context.Context, tenant core.TenantID, cutoff time.Time) ([]core.RunID, error) {
-	var gone []core.RunID
-	err := s.tx(ctx, tenant, func(tx *sql.Tx) error {
-		old, err := queryDocs(ctx, tx, "runs",
-			[]string{"status IN ('succeeded', 'failed', 'cancelled')", "created_at < ?"}, []any{cutoff.UnixNano()}, "seq", 0, decRun)
-		if err != nil {
-			return err
-		}
-		for _, r := range old {
-			if r.FinishedAt == nil || !r.FinishedAt.Before(cutoff) {
-				continue
-			}
-			for _, q := range runTables {
-				if _, err := tx.ExecContext(ctx, q, string(r.ID)); err != nil {
-					return internal(err)
-				}
-			}
-			gone = append(gone, r.ID)
-		}
-		return purgeFires(ctx, tx, cutoff)
-	})
+// ExpiredRuns are the runs that finished before cutoff. Unfinished runs are
+// never among them, whatever their age.
+func (s *Store) ExpiredRuns(ctx context.Context, tenant core.TenantID, cutoff time.Time) ([]core.RunID, error) {
+	q, err := s.read(ctx, tenant)
 	if err != nil {
 		return nil, err
 	}
-	return gone, nil
+	old, err := queryDocs(ctx, q, "runs",
+		[]string{"status IN ('succeeded', 'failed', 'cancelled')", "created_at < ?"}, []any{cutoff.UnixNano()}, "seq", 0, decRun)
+	if err != nil {
+		return nil, err
+	}
+	var out []core.RunID
+	for _, r := range old {
+		if r.FinishedAt != nil && r.FinishedAt.Before(cutoff) {
+			out = append(out, r.ID)
+		}
+	}
+	return out, nil
+}
+
+// DeleteRuns removes finished runs with everything stored under them, and the
+// trigger fires recorded before cutoff.
+func (s *Store) DeleteRuns(ctx context.Context, tenant core.TenantID, ids []core.RunID, cutoff time.Time) error {
+	return s.tx(ctx, tenant, func(tx *sql.Tx) error {
+		for _, id := range ids {
+			for _, q := range runTables {
+				if _, err := tx.ExecContext(ctx, q, string(id)); err != nil {
+					return internal(err)
+				}
+			}
+		}
+		return purgeFires(ctx, tx, cutoff)
+	})
 }
 
 func purgeFires(ctx context.Context, tx *sql.Tx, cutoff time.Time) error {

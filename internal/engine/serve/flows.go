@@ -156,6 +156,10 @@ func (f *Flows) Check(ctx context.Context, tenant core.TenantID, src Source) (Ch
 	if src.Bundle != "" {
 		flows = &spec.DirLocator{Dirs: []string{src.Bundle}}
 	}
+	// Before anything expands the flow: see restrict.Policy.Document.
+	if r, refused, err := f.refuseDocument(tenant, fl); err != nil || refused {
+		return Checked{Flow: fl, Report: r}, err
+	}
 	view, err := f.grantView(ctx, tenant)
 	if err != nil {
 		return Checked{}, err
@@ -169,6 +173,35 @@ func (f *Flows) Check(ctx context.Context, tenant core.TenantID, src Source) (Ch
 	return out, nil
 }
 
+// refuseDocument reports a flow of a restricted tenant that must not even be
+// expanded or validated.
+func (f *Flows) refuseDocument(tenant core.TenantID, fl *spec.Flow) (Report, bool, error) {
+	if f.policy == nil {
+		return Report{}, false, nil
+	}
+	p, ok, err := f.policy(tenant)
+	if err != nil || !ok {
+		return Report{}, false, err
+	}
+	vs := p.Document(fl)
+	if len(vs) == 0 {
+		return Report{}, false, nil
+	}
+	r := Report{Flow: fl.Name, Version: fl.Version, Hash: fl.Hash, Issues: restrictedIssues(vs), Errors: len(vs)}
+	return r, true, nil
+}
+
+func restrictedIssues(vs []restrict.Violation) []Issue {
+	out := make([]Issue, 0, len(vs))
+	for _, v := range vs {
+		out = append(out, Issue{
+			Code: string(core.CodeFlowRestricted), Severity: string(flowcheck.SeverityError),
+			Step: v.Step, Field: v.Field, Message: v.Message,
+		})
+	}
+	return out
+}
+
 // restrict adds, for a restricted tenant, an error for everything in the flow
 // it may not hold, ahead of the other findings.
 func (f *Flows) restrict(tenant core.TenantID, fl *spec.Flow, loc flowcheck.NodeResolver, flows spec.Locator, r *Report) error {
@@ -179,33 +212,25 @@ func (f *Flows) restrict(tenant core.TenantID, fl *spec.Flow, loc flowcheck.Node
 	if err != nil || !ok {
 		return err
 	}
-	var issues []Issue
-	add := func(v restrict.Violation) {
-		issues = append(issues, Issue{
-			Code: string(core.CodeFlowRestricted), Severity: string(flowcheck.SeverityError),
-			Step: v.Step, Field: v.Field, Message: v.Message,
-		})
-	}
 	if flows == nil {
-		flows = &spec.DirLocator{}
+		flows = &spec.DirLocator{} // nothing to include: refuseDocument saw to it
 	}
+	var vs []restrict.Violation
 	steps, err := spec.Expand(fl, flows)
 	if err != nil {
 		steps = fl.Steps
-		add(restrict.Violation{Message: "the flow does not expand: " + err.Error()})
+		vs = []restrict.Violation{{Message: "the flow does not expand: " + err.Error()}}
 	}
-	for _, v := range p.Flow(fl, steps, func(ref string) (*node.Spec, string, string, error) {
+	vs = append(vs, p.Flow(fl, steps, func(ref string) (*node.Spec, string, string, error) {
 		e, err := loc.Locate(ref)
 		if err != nil {
 			return nil, "", "", err //nolint:wrapcheck // the resolver's own error
 		}
 		return e.Spec, string(e.Source.Layer), e.Source.Pack, nil
-	}) {
-		add(v)
-	}
-	if len(issues) > 0 {
-		r.Issues = append(issues, r.Issues...)
-		r.Errors += len(issues)
+	})...)
+	if len(vs) > 0 {
+		r.Issues = append(restrictedIssues(vs), r.Issues...)
+		r.Errors += len(vs)
 		r.Valid = false
 	}
 	return nil

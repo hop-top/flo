@@ -42,6 +42,11 @@ type Config struct {
 	// Check, when set, is asked about a run's expanded flow before any of its
 	// steps is compiled; an error fails the run.
 	Check func(ctx context.Context, tenant core.TenantID, f *spec.Flow, steps []spec.Step, bundle string) error
+	// Admit, when set, is asked about the flow as written, before it is
+	// expanded; an error fails the run.
+	Admit func(tenant core.TenantID, f *spec.Flow) error
+	// Scope, when set, narrows the `config` namespace for a tenant.
+	Scope func(tenant core.TenantID, config map[string]any) (map[string]any, error)
 }
 
 const (

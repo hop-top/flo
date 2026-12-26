@@ -167,6 +167,9 @@ type StartRequest struct {
 	// Version pins a flow version (hash or document version). Empty starts
 	// the active version.
 	Version string
+	// Expect, with Version empty, is the hash the vars were bound for: the
+	// start is refused (retryable) when another version is active by now.
+	Expect string
 	// Vars are the bound, typed vars.
 	Vars    map[string]any
 	Trigger TriggerInfo

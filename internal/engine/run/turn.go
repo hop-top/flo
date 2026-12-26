@@ -660,7 +660,7 @@ func (t *turn) baseAct() cel.Activation {
 	}
 	act["trigger"] = trig
 	act["state"] = t.state
-	cfg := t.e.cfg.Config
+	cfg := t.p.config
 	if cfg == nil {
 		cfg = map[string]any{}
 	}

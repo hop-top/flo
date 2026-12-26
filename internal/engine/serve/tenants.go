@@ -199,13 +199,13 @@ func (e *Engine) PurgeRuns(ctx context.Context, t core.TenantID) (int, error) {
 	if err != nil || !ok || e.Config.RunsRetention <= 0 {
 		return 0, err //nolint:wrapcheck // *core.Error
 	}
-	ids, err := e.Store.PurgeRuns(ctx, t, e.Config.Clock.Now().Add(-e.Config.RunsRetention))
+	cutoff := e.Config.Clock.Now().Add(-e.Config.RunsRetention)
+	ids, err := e.Store.ExpiredRuns(ctx, t, cutoff)
 	if err != nil {
 		return 0, err //nolint:wrapcheck // *core.Error
 	}
-	if err := e.Queue.DeleteRuns(ctx, t, ids); err != nil {
-		return 0, err //nolint:wrapcheck // *core.Error
-	}
+	// Files and jobs first, records last: what fails here is found again by
+	// the next purge.
 	dir := e.Store.Registry().RunsDir(t)
 	for _, id := range ids {
 		// The run's log and anything recorded beside it.
@@ -218,6 +218,12 @@ func (e *Engine) PurgeRuns(ctx context.Context, t core.TenantID) (int, error) {
 				return 0, core.Wrap(core.CodeInternal, err)
 			}
 		}
+	}
+	if err := e.Queue.DeleteRuns(ctx, t, ids); err != nil {
+		return 0, err //nolint:wrapcheck // *core.Error
+	}
+	if err := e.Store.DeleteRuns(ctx, t, ids, cutoff); err != nil {
+		return 0, err //nolint:wrapcheck // *core.Error
 	}
 	return len(ids), nil
 }
@@ -309,7 +315,9 @@ func (w gatedWorker) Handle(t core.JobType, h core.JobHandler) {
 		}
 		ctx, release, err := w.e.Use(ctx, j.Tenant)
 		if err != nil {
-			return nil //nolint:nilerr // being purged: the job goes with it
+			// Being purged: the purge deletes the job. Not done, so that a
+			// purge that fails leaves the run its job.
+			return err
 		}
 		defer release()
 		if !w.e.Store.Registry().Exists(j.Tenant) {
