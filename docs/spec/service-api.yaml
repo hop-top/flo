@@ -14,7 +14,12 @@ info:
     `Authorization: Bearer <service token>`.
 
     A flow may use actions of the platform pack only; anything else is
-    `flow_restricted`, at apply and again when a run starts.
+    `flow_restricted`, at apply and again when a run starts. So are `include`
+    and a flow that unrolls to more than 200 steps. Its `config` namespace
+    holds the platform pack's settings only.
+
+    Until the engine has finished starting (`/readyz`), every `/v1` call
+    answers 503 `unavailable`.
 
     Request bodies are JSON (`Content-Type: application/json`), at most
     1 MiB; unknown fields are refused. Timestamps are RFC 3339, UTC.
@@ -201,7 +206,12 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Started" } } }
         "400": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
-        "409": { $ref: "#/components/responses/Error" }
+        "409":
+          description: |
+            `flow_not_active`, `idempotency_key_reused`, or
+            `flow_version_conflict` (class `transient`: another version became
+            active during the call; send it again)
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
 
   /v1/tenants/{tenant}/runs:
     parameters: [{ $ref: "#/components/parameters/tenant" }]

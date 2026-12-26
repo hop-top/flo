@@ -41,8 +41,9 @@ are never read from the environment.
 
 **What its flows may hold.** Steps that use an action of the platform pack,
 with `when`, `for_each`, `repeat`, `retry`, manual, schedule and event
-triggers. Refused (`flow_restricted`), at apply and again when a run starts:
-`exec`, `agent`, `human`, sub-flows, `check`, calendar triggers, another
+triggers, unrolling to at most 200 steps, reading `config.<platform pack>`
+only. Refused (`flow_restricted`), at apply and again when a run starts:
+`include`, `exec`, `agent`, `human`, sub-flows, `check`, calendar triggers, another
 `run_as`, built-in, bundle, plugin, command and other packs' nodes.
 
 **What a platform action must be.** An `http` node that declares `idempotent`
