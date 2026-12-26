@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -24,6 +25,7 @@ import (
 
 	"hop.top/kit/go/runtime/sideeffect"
 
+	"hop.top/flo/internal/access/restrict"
 	"hop.top/flo/internal/core"
 	"hop.top/flo/internal/nodes/render"
 	"hop.top/flo/spec/node"
@@ -68,6 +70,9 @@ type Request struct {
 // response, an unlisted status).
 func NewClient() *http.Client {
 	return &http.Client{CheckRedirect: func(_ *http.Request, via []*http.Request) error {
+		if _, pinned := core.PinnedOrigins(via[0].Context()); pinned {
+			return http.ErrUseLastResponse
+		}
 		if len(via) >= 10 {
 			return errors.New("stopped after 10 redirects")
 		}
@@ -227,6 +232,11 @@ func (x *Executor) Execute(ctx context.Context, inv core.Invocation) (core.Resul
 	}
 	if authz.name != "" {
 		hreq.Header.Set(authz.name, authz.value)
+	}
+
+	if origins, pinned := core.PinnedOrigins(ctx); pinned && !slices.Contains(origins, restrict.Origin(hreq.URL)) {
+		e := core.Errorf(core.CodeFlowRestricted, "%s: %s is not an address configured for the platform pack", inv.Node.Node, hreq.URL.Host)
+		return fail(core.Result{}, e, core.EffectNone), nil
 	}
 
 	out := core.Result{Calls: 1}

@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"hop.top/flo/internal/core"
+	"hop.top/flo/spec"
 )
 
 // Config tunes an Executor. The zero value is usable.
@@ -38,6 +39,9 @@ type Config struct {
 	// Config is the read-only `config` namespace of expressions, and the
 	// source of `config.eva.url`.
 	Config map[string]any
+	// Check, when set, is asked about a run's expanded flow before any of its
+	// steps is compiled; an error fails the run.
+	Check func(ctx context.Context, tenant core.TenantID, f *spec.Flow, steps []spec.Step, bundle string) error
 }
 
 const (

@@ -180,6 +180,14 @@ func engineConfig(root *kitcli.Root) (serve.Config, error) {
 			WithSuggestion("list host names, addresses or CIDRs such as 100.64.0.0/10")
 	}
 	cfg.ExprConfig = exprConfig(root)
+	cfg.Platform = setting(root, "FLO_API_PACK", configAPIPack)
+	cfg.ActivationGate = setting(root, "FLO_ENGINE_ACTIVATION_GATE", configActivationGate)
+	if cfg.RunsRetention, err = durationSetting(root, "FLO_RUNS_RETENTION", configRunsRetention); err != nil {
+		return serve.Config{}, err
+	}
+	if cfg.RunsRetention < 0 {
+		return serve.Config{}, core.Errorf(core.CodeUsage, "runs.retention: %s is negative", cfg.RunsRetention)
+	}
 	bc, err := bosSettings(root)
 	if err != nil {
 		return serve.Config{}, err

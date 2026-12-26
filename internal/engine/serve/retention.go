@@ -54,3 +54,13 @@ func (e *Engine) recordingRetention(ctx context.Context, tenant core.TenantID) (
 	}
 	return out, nil
 }
+
+// prune is the Pruner's further duty: old recordings and, for a service
+// tenant, old runs.
+func (e *Engine) prune(ctx context.Context, tenant core.TenantID, cutoff time.Time) error {
+	if err := e.pruneRecordings(ctx, tenant, cutoff); err != nil {
+		return err
+	}
+	_, err := e.PurgeRuns(ctx, tenant)
+	return err
+}

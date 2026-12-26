@@ -318,6 +318,15 @@ func (e *Engine) openSandbox(ctx context.Context, root string, tape *flowtest.Ta
 	if err != nil {
 		return nil, err
 	}
+	// A service tenant stays one in the sandbox.
+	mark, service, err := e.Store.Registry().Service(cfg.Tenant)
+	if err == nil && service {
+		err = inner.Store.Registry().MarkService(cfg.Tenant, mark)
+	}
+	if err != nil {
+		_ = inner.Close(ctx)
+		return nil, err //nolint:wrapcheck // *core.Error
+	}
 	sb := &sandbox{Engine: inner, state: inner.Services.State}
 	svc := inner.Services
 	svc.Dispatcher = testDispatcher{svc.Dispatcher, cfg.Clock, sb}

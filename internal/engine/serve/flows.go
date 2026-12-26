@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 
+	"hop.top/flo/internal/access/restrict"
 	"hop.top/flo/internal/core"
 	"hop.top/flo/spec"
 	"hop.top/flo/spec/cel"
@@ -22,6 +23,8 @@ type Flows struct {
 	nodes *Nodes
 	// localHosts is privacy.local_hosts, read by V19.
 	localHosts *node.LocalHosts
+	// policy is the restriction of a tenant (Engine.Policy).
+	policy func(core.TenantID) (restrict.Policy, bool, error)
 }
 
 // NewFlows returns the flow operations over the engine's services.
@@ -160,7 +163,52 @@ func (f *Flows) Check(ctx context.Context, tenant core.TenantID, src Source) (Ch
 	rep := flowcheck.Check(fl, flowcheck.Options{Nodes: loc, Flows: flows, Grants: view, LocalHosts: f.localHosts})
 	out := Checked{Flow: fl, Report: reportOf(fl, rep)}
 	out.Capabilities = capabilitiesOf(fl, loc, flows)
+	if err := f.restrict(tenant, fl, loc, flows, &out.Report); err != nil {
+		return Checked{}, err
+	}
 	return out, nil
+}
+
+// restrict adds, for a restricted tenant, an error for everything in the flow
+// it may not hold, ahead of the other findings.
+func (f *Flows) restrict(tenant core.TenantID, fl *spec.Flow, loc flowcheck.NodeResolver, flows spec.Locator, r *Report) error {
+	if f.policy == nil {
+		return nil
+	}
+	p, ok, err := f.policy(tenant)
+	if err != nil || !ok {
+		return err
+	}
+	var issues []Issue
+	add := func(v restrict.Violation) {
+		issues = append(issues, Issue{
+			Code: string(core.CodeFlowRestricted), Severity: string(flowcheck.SeverityError),
+			Step: v.Step, Field: v.Field, Message: v.Message,
+		})
+	}
+	if flows == nil {
+		flows = &spec.DirLocator{}
+	}
+	steps, err := spec.Expand(fl, flows)
+	if err != nil {
+		steps = fl.Steps
+		add(restrict.Violation{Message: "the flow does not expand: " + err.Error()})
+	}
+	for _, v := range p.Flow(fl, steps, func(ref string) (*node.Spec, string, string, error) {
+		e, err := loc.Locate(ref)
+		if err != nil {
+			return nil, "", "", err //nolint:wrapcheck // the resolver's own error
+		}
+		return e.Spec, string(e.Source.Layer), e.Source.Pack, nil
+	}) {
+		add(v)
+	}
+	if len(issues) > 0 {
+		r.Issues = append(issues, r.Issues...)
+		r.Errors += len(issues)
+		r.Valid = false
+	}
+	return nil
 }
 
 func reportOf(fl *spec.Flow, rep flowcheck.Report) Report {

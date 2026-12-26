@@ -581,7 +581,7 @@ func (t *turn) complete(ctx context.Context) error {
 			f = core.FailureOf(core.New(core.CodeRunFailed, "step failed"))
 		}
 		out := &core.Failure{Code: core.CodeRunFailed, Message: fmt.Sprintf("step %s failed: %s", id, f.Message), Transience: core.TransiencePermanent,
-			Detail: map[string]any{"step": id, "code": string(f.Code)}}
+			Detail: map[string]any{"step": id, "code": string(f.Code), "class": string(f.Transience)}}
 		if f.Code == core.CodeStateTooLarge {
 			out.Code = f.Code
 		}

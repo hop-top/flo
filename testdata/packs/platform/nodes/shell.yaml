@@ -1,0 +1,9 @@
+node: platform/shell@1
+kind: command
+description: A process; restricted tenants never run one, even from the platform pack.
+argv: [sh, -c, "echo ran"]
+inputs: {}
+outputs: { schema: {} }
+capabilities: [lead.read]
+side_effect: read
+privacy: local
