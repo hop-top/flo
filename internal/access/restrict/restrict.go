@@ -7,6 +7,7 @@
 package restrict
 
 import (
+	"fmt"
 	"net"
 	"net/url"
 	"slices"
@@ -36,6 +37,41 @@ type Violation struct {
 // Resolve finds the node a step uses: its spec, the layer that served it and,
 // for a pack, the pack.
 type Resolve func(ref string) (s *node.Spec, layer, pack string, err error)
+
+// MaxSteps is the most steps a flow of a service tenant unrolls to.
+const MaxSteps = 200
+
+// Document lists what must be refused before a flow is expanded or validated,
+// because doing either would already act on it: an include, which reads a
+// file of the server, and repeats that unroll without bound.
+func (p Policy) Document(f *spec.Flow) []Violation {
+	var out []Violation
+	var count func([]spec.Step) int
+	count = func(ss []spec.Step) int {
+		n := 0
+		for i := range ss {
+			s := &ss[i]
+			if s.Include != "" {
+				out = append(out, Violation{Step: s.ID, Field: "include", Message: "include reads a file of the server"})
+			}
+			inner := count(s.Steps)
+			switch {
+			case s.Repeat > MaxSteps:
+				n = MaxSteps + 1
+			case s.Repeat > 0:
+				n += s.Repeat * inner
+			default:
+				n += 1 + inner
+			}
+			n = min(n, MaxSteps+1) // saturate, so no product overflows
+		}
+		return n
+	}
+	if count(f.Steps) > MaxSteps {
+		out = append(out, Violation{Field: "repeat", Message: fmt.Sprintf("the flow unrolls to more than %d steps", MaxSteps)})
+	}
+	return out
+}
 
 // Node refuses a resolved node that is not a platform action. The error is
 // flow_restricted.

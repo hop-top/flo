@@ -48,6 +48,46 @@ func (e *Engine) Policy(tenant core.TenantID) (restrict.Policy, bool, error) {
 	return restrict.Policy{Pack: mark.Pack, Profile: e.Config.Engine}, true, nil
 }
 
+// admitDocument is the executor's look at a flow before it expands it.
+func (e *Engine) admitDocument(tenant core.TenantID, f *spec.Flow) error {
+	p, ok, err := e.Policy(tenant)
+	if err != nil || !ok {
+		return err
+	}
+	return violation(p.Document(f))
+}
+
+// scopeConfig leaves a restricted tenant its platform pack's configuration
+// only: what else the operator set is not for its flows to read or send.
+func (e *Engine) scopeConfig(tenant core.TenantID, config map[string]any) (map[string]any, error) {
+	p, ok, err := e.Policy(tenant)
+	if err != nil || !ok {
+		return config, err
+	}
+	out := map[string]any{}
+	if v, ok := config[p.Pack]; ok {
+		out[p.Pack] = v
+	}
+	return out, nil
+}
+
+// violation is the error of the first violation, nil for none.
+func violation(vs []restrict.Violation) error {
+	if len(vs) == 0 {
+		return nil
+	}
+	v := vs[0]
+	msg := v.Message
+	if v.Step != "" {
+		msg = "step " + v.Step + ": " + msg
+	}
+	out := core.New(core.CodeFlowRestricted, msg)
+	if v.Step != "" {
+		out = out.WithDetail("step", v.Step)
+	}
+	return out
+}
+
 // checkPlan is the executor's look at a run's flow before any step of it
 // runs: the version on record against the nodes as they resolve now.
 func (e *Engine) checkPlan(ctx context.Context, tenant core.TenantID, f *spec.Flow, steps []spec.Step, bundle string) error {
@@ -62,19 +102,7 @@ func (e *Engine) checkPlan(ctx context.Context, tenant core.TenantID, f *spec.Fl
 		}
 		return n.Spec, string(n.Source.Layer), n.Source.Pack, nil
 	})
-	if len(vs) == 0 {
-		return nil
-	}
-	v := vs[0]
-	msg := v.Message
-	if v.Step != "" {
-		msg = "step " + v.Step + ": " + msg
-	}
-	out := core.New(core.CodeFlowRestricted, msg)
-	if v.Step != "" {
-		out = out.WithDetail("step", v.Step)
-	}
-	return out
+	return violation(vs)
 }
 
 // guardedRunner is the last check before anything is executed: under a

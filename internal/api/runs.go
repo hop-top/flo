@@ -144,13 +144,21 @@ func (s *Server) startRun(ctx context.Context, r *http.Request, t core.TenantID)
 		return 0, nil, core.New(core.CodeUsage, "trigger.kind: want manual or event")
 	}
 	name := r.PathValue("flow")
-	vars, err := s.bindVars(ctx, t, name, in)
+	vars, bound, err := s.bindVars(ctx, t, name, in)
 	if err != nil {
 		return 0, nil, err
 	}
+	payload := in.Trigger.Payload
+	if payload != nil {
+		v, err := core.NormalizeJSON(payload)
+		if err != nil {
+			return 0, nil, core.Wrap(core.CodeInputInvalid, err)
+		}
+		payload, _ = v.(map[string]any)
+	}
 	res, err := s.eng.Services.Starter.Start(ctx, core.StartRequest{
-		Tenant: t, Flow: name, Vars: vars, IdemKey: in.IdemKey, StrictKey: true, StartedBy: s.eng.Config.Engine,
-		Trigger: core.TriggerInfo{Kind: kind, EventID: in.Trigger.EventID, Payload: in.Trigger.Payload},
+		Tenant: t, Flow: name, Expect: bound, Vars: vars, IdemKey: in.IdemKey, StrictKey: true, StartedBy: s.eng.Config.Engine,
+		Trigger: core.TriggerInfo{Kind: kind, EventID: in.Trigger.EventID, Payload: payload},
 	})
 	if err != nil {
 		return 0, nil, err //nolint:wrapcheck // *core.Error
@@ -170,11 +178,11 @@ func (s *Server) startRun(ctx context.Context, r *http.Request, t core.TenantID)
 // bindVars types the vars by the version the run has, or will have: the run
 // the key already made, else the active one. Without either it binds nothing
 // and the start says why.
-func (s *Server) bindVars(ctx context.Context, t core.TenantID, name string, in startBody) (map[string]any, error) {
+func (s *Server) bindVars(ctx context.Context, t core.TenantID, name string, in startBody) (vars map[string]any, hash string, err error) {
 	var v core.FlowVersion
 	run, ok, err := s.eng.Services.Runs.LookupIdem(ctx, t, name, in.IdemKey)
 	if err != nil {
-		return nil, err //nolint:wrapcheck // *core.Error
+		return nil, "", err //nolint:wrapcheck // *core.Error
 	}
 	if ok {
 		v, err = s.eng.Services.Flows.GetVersion(ctx, t, name, run.Flow.Hash)
@@ -182,11 +190,11 @@ func (s *Server) bindVars(ctx context.Context, t core.TenantID, name string, in 
 		v, err = s.eng.Services.Flows.Active(ctx, t, name)
 	}
 	if err != nil {
-		return nil, err //nolint:wrapcheck // *core.Error
+		return nil, "", err //nolint:wrapcheck // *core.Error
 	}
 	f, err := cel.ParseFlow(bytes.NewReader(v.Source), v.Name+".yaml")
 	if err != nil {
-		return nil, core.Wrap(core.CodeInvalidFlow, err)
+		return nil, "", core.Wrap(core.CodeInvalidFlow, err)
 	}
 	text := make(map[string]string, len(in.Vars))
 	for k, raw := range in.Vars {
@@ -197,11 +205,11 @@ func (s *Server) bindVars(ctx context.Context, t core.TenantID, name string, in 
 			text[k] = string(raw)
 		}
 	}
-	vars, err := specrun.ResolveVars(f, text)
+	vars, err = specrun.ResolveVars(f, text)
 	if err != nil {
-		return nil, core.Wrap(core.CodeInvalidVar, err)
+		return nil, "", core.Wrap(core.CodeInvalidVar, err)
 	}
-	return vars, nil
+	return vars, v.Hash, nil
 }
 
 func encodeCursor(seq int64) *string {

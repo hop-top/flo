@@ -57,9 +57,6 @@ func (s *Server) applyFlow(ctx context.Context, r *http.Request, t core.TenantID
 	}
 	res, err := s.eng.Flows.Apply(ctx, t, s.eng.Config.Engine, src)
 	if err != nil {
-		if res.Report.Errors > 0 {
-			return 0, nil, &validation{err: err, issues: res.Report.Issues}
-		}
 		return 0, nil, err //nolint:wrapcheck // *core.Error
 	}
 	status := http.StatusOK

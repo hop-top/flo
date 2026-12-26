@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"hop.top/flo/internal/core"
 	"hop.top/flo/internal/engine/serve"
@@ -367,5 +368,101 @@ func TestServiceSecretsDoNotFallBack(t *testing.T) {
 	run, _ := r.run("steps:\n" + okStep)
 	if run.Status != core.RunFailed || run.Failure.Detail["code"] != string(core.CodeSecretNotFound) || r.hits.Load() != 0 {
 		t.Fatalf("run = %s %+v, %d requests", run.Status, run.Failure, r.hits.Load())
+	}
+}
+
+// include reads a file of the server: refused before anything is opened.
+func TestRestrictedIncludeReadsNothing(t *testing.T) {
+	r := newRestricted(t)
+	dir := t.TempDir()
+	flow := filepath.Join(dir, "operator.yaml")
+	other := filepath.Join(dir, "notes.yaml")
+	for path, body := range map[string]string{
+		flow:  "flow: operator\nversion: 1.0.0\nsteps:\n" + okStep,
+		other: "topsecretkey: hunter2\n",
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, steps := range map[string]string{
+		"a flow":     "steps:\n  - id: x\n    include: " + flow + "\n",
+		"a file":     "steps:\n  - id: x\n    include: " + other + "\n",
+		"in a block": "steps:\n  - id: r\n    repeat: 2\n    steps:\n      - id: x\n        include: " + flow + "\n",
+	} {
+		res, err := r.eng.Flows.Apply(bg, brand, "flo", doc(steps))
+		if !core.IsCode(err, core.CodeFlowRestricted) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if said := fmt.Sprint(err, res.Report.Issues); strings.Contains(said, "topsecretkey") || strings.Contains(said, "hunter2") {
+			t.Errorf("%s: the file is quoted: %s", name, said)
+		}
+		run, recs := r.run(steps)
+		if run.Status != core.RunFailed || run.Failure.Code != core.CodeFlowRestricted || len(recs) != 0 {
+			t.Errorf("%s run: %s %+v", name, run.Status, run.Failure)
+		}
+	}
+	if r.hits.Load() != 0 {
+		t.Errorf("%d requests", r.hits.Load())
+	}
+}
+
+// repeat unrolls in memory: a restricted flow has a bounded number of steps.
+func TestRestrictedRepeatIsBounded(t *testing.T) {
+	r := newRestricted(t)
+	one := "      - id: a\n        uses: platform/notify@1\n        with: { lead: l1 }\n"
+	for name, steps := range map[string]string{
+		"wide":   "steps:\n  - id: r\n    repeat: 500\n    steps:\n" + one,
+		"nested": "steps:\n  - id: r\n    repeat: 20\n    steps:\n      - id: s\n        repeat: 20\n        steps:\n          - id: a\n            uses: platform/notify@1\n            with: { lead: l1 }\n",
+	} {
+		if _, err := r.apply(brand, "flo", doc(steps)); !core.IsCode(err, core.CodeFlowRestricted) {
+			t.Errorf("%s: %v", name, err)
+		}
+		run, recs := r.run(steps)
+		if run.Status != core.RunFailed || run.Failure.Code != core.CodeFlowRestricted || len(recs) != 0 {
+			t.Errorf("%s run: %s %+v", name, run.Status, run.Failure)
+		}
+	}
+}
+
+// A restricted flow reads its pack's configuration, no other.
+func TestRestrictedConfigNamespace(t *testing.T) {
+	r := newRestricted(t)
+	run, _ := r.run("steps:\n  - id: a\n    uses: platform/notify@1\n    with: { lead: \"{{ config.other.url }}\" }\n")
+	if run.Status != core.RunFailed || r.hits.Load() != 0 {
+		t.Fatalf("run = %s %+v, %d requests", run.Status, run.Failure, r.hits.Load())
+	}
+}
+
+// Runs whose files cannot be removed stay on record, so the next purge
+// finds them again.
+func TestPurgeRunsKeepsWhatItCouldNotRemove(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory modes")
+	}
+	r := newRestricted(t)
+	r.cfg.RunsRetention = time.Nanosecond
+	r.open()
+	run, _ := r.run("steps:\n" + okStep)
+	runs := filepath.Join(r.root, "tenants", string(brand), "runs")
+	if err := os.Chmod(runs, 0o500); err != nil { //nolint:gosec // the test's own directory
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(runs, 0o700) }) //nolint:gosec // the test's own directory
+	time.Sleep(time.Millisecond)
+	if _, err := r.eng.PurgeRuns(bg, brand); err == nil {
+		t.Fatal("purge of a read-only directory succeeded")
+	}
+	if _, err := r.eng.Services.Runs.GetRun(bg, brand, run.ID); err != nil {
+		t.Fatalf("the run is gone though its log is not: %v", err)
+	}
+	if err := os.Chmod(runs, 0o700); err != nil { //nolint:gosec // the test's own directory
+		t.Fatal(err)
+	}
+	if n, err := r.eng.PurgeRuns(bg, brand); err != nil || n != 1 {
+		t.Fatalf("second purge: %d, %v", n, err)
+	}
+	if _, err := os.Stat(filepath.Join(runs, string(run.ID)+".jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("log: %v", err)
 	}
 }

@@ -31,6 +31,8 @@ type plan struct {
 	staticSteps map[string]any
 	// bundle is the flow bundle directory, the nodes/ layer of node lookup.
 	bundle string
+	// config is the `config` namespace the tenant's expressions read.
+	config map[string]any
 }
 
 // stepPlan is one expanded step.
@@ -76,6 +78,17 @@ func (e *Executor) loadPlan(ctx context.Context, run core.Run) (*plan, error) {
 	if err != nil {
 		return nil, core.Wrap(core.CodeInvalidFlow, err)
 	}
+	if e.cfg.Admit != nil {
+		if err := e.cfg.Admit(run.Tenant, f); err != nil {
+			return nil, err
+		}
+	}
+	config := e.cfg.Config
+	if e.cfg.Scope != nil {
+		if config, err = e.cfg.Scope(run.Tenant, config); err != nil {
+			return nil, err
+		}
+	}
 	steps, err := expandSteps(f, fv.Bundle)
 	if err != nil {
 		return nil, core.Wrap(core.CodeInvalidFlow, err)
@@ -91,7 +104,7 @@ func (e *Executor) loadPlan(ctx context.Context, run core.Run) (*plan, error) {
 	if err != nil {
 		return nil, core.Wrap(core.CodeInternal, err)
 	}
-	p := &plan{flow: &ef, settings: set, env: env, byID: map[string]*stepPlan{}, staticSteps: map[string]any{}, bundle: fv.Bundle}
+	p := &plan{config: config, flow: &ef, settings: set, env: env, byID: map[string]*stepPlan{}, staticSteps: map[string]any{}, bundle: fv.Bundle}
 	for i := range steps {
 		sp, err := e.compileStep(ctx, p, run, &steps[i], i)
 		if err != nil {

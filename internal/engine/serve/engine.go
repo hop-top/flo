@@ -253,7 +253,7 @@ func (e *Engine) wire() error {
 		Commands: commands, Checker: recordingChecker{e: e, inner: eva.New(httpc)}, Secrets: e.secretLog,
 		Grants: e.Grants, ApprovalSvc: e.Approvals, Admission: adm, Gate: activation, Tasks: tasks, Trust: trust,
 	}
-	e.Executor = run.New(e.Services, run.Config{MaxParallel: cfg.MaxParallel, Config: cfg.ExprConfig, Check: e.checkPlan})
+	e.Executor = run.New(e.Services, run.Config{MaxParallel: cfg.MaxParallel, Config: cfg.ExprConfig, Admit: e.admitDocument, Scope: e.scopeConfig, Check: e.checkPlan})
 	worker := gatedWorker{JobWorker: e.Worker, e: e}
 	worker.Handle(core.JobRunAdvance, e.advance)
 	e.Scheduler.Register(worker)

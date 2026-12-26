@@ -90,6 +90,10 @@ func (s *starter) Start(ctx context.Context, req StartRequest) (StartResult, err
 			return StartResult{Run: r}, nil
 		}
 	}
+	if req.Version == "" && req.Expect != "" && fv.Hash != req.Expect {
+		return StartResult{}, Errorf(CodeFlowVersionConflict, "flow %s: another version became active, try again", req.Flow).
+			WithTransience(TransienceTransient)
+	}
 	f, err := cel.ParseFlow(bytes.NewReader(fv.Source), fv.Name+".yaml")
 	if err != nil {
 		return StartResult{}, Wrap(CodeInvalidFlow, err)
