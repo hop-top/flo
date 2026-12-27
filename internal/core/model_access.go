@@ -48,6 +48,8 @@ type FlowVersion struct {
 	// Bundle is the directory the document was applied from, for its nodes/
 	// layer; empty for a single file with none.
 	Bundle string `json:"bundle,omitempty"`
+	// Values are what a template was applied with; empty for any other flow.
+	Values map[string]any `json:"values,omitempty"`
 
 	State       FlowState  `json:"state"`
 	CreatedAt   time.Time  `json:"created_at"`
@@ -66,6 +68,7 @@ type NewFlowVersion struct {
 	Source  []byte
 	Bundle  string
 	At      time.Time
+	Values  map[string]any
 }
 
 // FlowSummary is one row of a flow listing.

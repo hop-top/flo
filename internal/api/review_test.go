@@ -19,22 +19,6 @@ import (
 	"hop.top/flo/internal/engine/serve"
 )
 
-// apply applies a document for a tenant and returns the response.
-func (r *rig) apply(tenant string, status int, document string) resp {
-	r.t.Helper()
-	return r.want(status, "POST", "/v1/tenants/"+tenant+"/flows", map[string]any{"document": document})
-}
-
-func (r *rig) use(tenant string, document string) {
-	r.t.Helper()
-	applied := r.do("POST", "/v1/tenants/"+tenant+"/flows", map[string]any{"document": document})
-	if applied.Status != 200 && applied.Status != 201 {
-		r.t.Fatalf("apply = %s", applied.Raw)
-	}
-	r.want(200, "POST", "/v1/tenants/"+tenant+"/flows/"+applied.str("flow")+"/activate",
-		map[string]any{"version": applied.str("version", "hash")})
-}
-
 func payload(key string, p map[string]any) map[string]any {
 	return map[string]any{"idempotency_key": key, "trigger": map[string]any{"payload": p}}
 }
@@ -44,67 +28,19 @@ func (r *rig) beginWith(tenant, key string, p map[string]any) string {
 	return r.want(201, "POST", "/v1/tenants/"+tenant+"/flows/f/runs", payload(key, p)).str("run", "id")
 }
 
-// Every expression form outside the list is refused at apply, with its own
-// code, naming the form.
-func TestExpressionFormsAreRefused(t *testing.T) {
+// A template is the operator's and uses the whole language, macros and
+// regular expressions too.
+func TestTemplatesUseTheWholeLanguage(t *testing.T) {
 	r := newRig(t)
-	r.want(201, "PUT", "/v1/tenants/acme", nil)
-	with := func(expr string) string {
-		return flowOf("steps:\n  - id: a\n    uses: platform/notify@1\n    with:\n      lead: |-\n        {{ " + expr + " }}\n")
-	}
-	for name, c := range map[string]struct{ expr, names string }{
-		"range":           {`lists.range(500000)`, "lists.range"},
-		"reverse of dyn":  {`[dyn(lists.range(5))].map(r, [r.reverse()]).size() > 0`, "size"},
-		"replace":         {`trigger.lead.replace("a", "aaaaaaaaaa")`, "replace"},
-		"matches":         {`trigger.lead.matches("(a?){900}b")`, "matches"},
-		"indexOf":         {`trigger.lead.indexOf(trigger.sub)`, "indexOf"},
-		"comprehension":   {`trigger.list.all(x, x == 1)`, "all"},
-		"map macro":       {`trigger.list.map(x, x)`, "map"},
-		"size":            {`size(trigger.lead)`, "size"},
-		"dyn":             {`dyn(trigger.lead)`, "dyn"},
-		"list equality":   {`trigger.a == trigger.b`, "lists or maps"},
-		"list inequality": {`[trigger.a] != [trigger.b]`, "list literal"},
-		"list literal":    {`[trigger.lead]`, "list literal"},
-		"map literal":     {`{"a": trigger.lead}`, "map literal"},
-		"in a read list":  {`"a" in trigger.list`, "literal list"},
-		"string join":     {`trigger.a + trigger.b`, "arithmetic"},
-		"string concat":   {`"a" + trigger.b`, "arithmetic"},
-		"computed index":  {`trigger.list[trigger.i]`, "index"},
-		"whole namespace": {`trigger`, "trigger"},
-		"contains a read": {`trigger.a.contains(trigger.b)`, "contains"},
-		"too many nodes":  {strings.Repeat(`trigger.a == "x" || `, 40) + "true", "nodes"},
-		"too long":        {`trigger.a == "` + strings.Repeat("x", 1100) + `"`, "bytes"},
-	} {
-		x := r.apply("acme", 422, with(c.expr))
-		if x.code() != "expression_form" || !strings.Contains(x.Raw, c.names) {
-			t.Errorf("%s = %s", name, x.Raw)
-		}
-	}
-	for name, doc := range map[string]string{
-		"when":   flowOf(notifyStep + "    when: 'trigger.a.matches(\"x\")'\n"),
-		"group":  flowOf("concurrency: { group: '{{ trigger.a.replace(\"a\", \"b\") }}' }\n" + notifyStep),
-		"return": flowOf(notifyStep + "returns:\n  a: '{{ lists.range(3) }}'\n"),
-		"items":  flowOf("steps:\n  - id: a\n    uses: platform/notify@1\n    for_each: '{{ [\"a\", \"b\"] }}'\n    with: { lead: l1 }\n"),
-		"state":  flowOf("state: { k: { default: \"\" } }\n" + notifyStep + "    outputs: { state: { k: '{{ result.a.replace(\"a\", \"b\") }}' } }\n"),
-		"source": flowOf("on:\n  - event: { source: 'x', when: 'trigger.a.matches(\"x\")' }\n" + notifyStep),
-	} {
-		if x := r.apply("acme", 422, doc); x.code() != "expression_form" {
-			t.Errorf("%s = %s", name, x.Raw)
-		}
-	}
-}
-
-// The listed forms work.
-func TestListedExpressionForms(t *testing.T) {
-	r := newRig(t)
-	r.install("acme", flowOf("vars:\n  who: { type: string, default: ann }\n"+
+	r.install("acme", flowOf("x-values: { who: { max_length: 20 } }\nvars:\n  who: { type: string, default: ann }\n"+
 		"concurrency: { max: 4, group: 'g-{{ trigger.lead }}-{{ who }}' }\n"+
 		"state: { last: { default: \"\" } }\n"+
 		"steps:\n  - id: a\n    uses: platform/notify@1\n    for_each: '{{ trigger.leads }}'\n"+
 		"    when: >-\n      has(trigger.lead) && !(trigger.lead == \"no\") && trigger.n * 2 > 3 &&\n"+
 		"      trigger.lead in [\"l1\", \"l2\"] && (trigger.lead.startsWith(\"l\") || trigger.lead.endsWith(\"x\")) &&\n"+
 		"      trigger.lead.contains(\"1\") && string(trigger.n) == \"2\" && int(trigger.n) + 1 == 3 &&\n"+
-		"      trigger.leads[0] == \"l1\" && vars.who != \"\" && state.last == \"\"\n"+
+		"      trigger.leads[0] == \"l1\" && vars.who != \"\" && state.last == \"\" &&\n"+
+		"      trigger.leads.all(x, x.matches(\"^l[0-9]$\")) && size(trigger.leads.map(x, x)) == 2\n"+
 		"    with: { lead: '{{ item }}-{{ index }}-{{ trigger.n > 1 ? trigger.lead : \"z\" }}' }\n"+
 		"    outputs: { state: { last: '{{ item }}' } }\n"+
 		"  - id: b\n    uses: platform/notify@1\n    depends_on: [a]\n    when: 'results[\"a\"][0].ok == true'\n    with: { lead: '{{ string(results.a[1].ok) }}' }\n"+
@@ -128,11 +64,8 @@ func TestHostFlowsRun(t *testing.T) {
 	r.want(201, "PUT", "/v1/tenants/acme", nil)
 	r.want(204, "PUT", "/v1/tenants/acme/secrets/brand_key", map[string]any{"value": "key-of-acme"})
 	for _, name := range []string{"welcome", "big-lead"} {
-		doc, err := os.ReadFile(filepath.Join("testdata", "host", "flows", name+".yaml")) //nolint:gosec // test data
-		if err != nil {
-			t.Fatal(err)
-		}
-		r.use("acme", string(doc))
+		r.want(201, "POST", "/v1/tenants/acme/flows", map[string]any{"template": name, "version": "1.0.0"})
+		r.want(200, "POST", "/v1/tenants/acme/flows/"+name+"/activate", nil)
 		id := r.want(201, "POST", "/v1/tenants/acme/flows/"+name+"/runs", payload(name, map[string]any{"subject": "s1"})).str("run", "id")
 		if x := r.finish("acme", id); x.str("status") != "succeeded" {
 			t.Fatalf("%s = %s", name, x.Raw)
@@ -160,17 +93,20 @@ func TestReturnsAndStateAreBounded(t *testing.T) {
 	if x.str("status") != "failed" || x.str("failure", "code") != "run_limit" {
 		t.Fatalf("run = %s %s", x.str("status"), x.str("failure", "message"))
 	}
-	if y := r.apply("acme", 422, flowOf(notifyStep+returns(51))); y.code() != "flow_restricted" {
-		t.Errorf("51 returns = %s", y.Raw)
+	for name, doc := range map[string]string{"51 returns": flowOf(notifyStep + returns(51)), "51 state keys": flowOf(keys(51) + notifyStep)} {
+		if err := openWith(t, map[string]string{"bad.yaml": doc}); err == nil || !strings.Contains(err.Error(), "bad.yaml") {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
-	var keys strings.Builder
-	keys.WriteString("state:\n")
-	for i := range 51 {
-		fmt.Fprintf(&keys, "  k%02d: { default: \"\" }\n", i)
+}
+
+func keys(n int) string {
+	var b strings.Builder
+	b.WriteString("state:\n")
+	for i := range n {
+		fmt.Fprintf(&b, "  k%02d: { default: \"\" }\n", i)
 	}
-	if y := r.apply("acme", 422, flowOf(keys.String()+notifyStep)); y.code() != "flow_restricted" {
-		t.Errorf("51 state keys = %s", y.Raw)
-	}
+	return b.String()
 }
 
 // writes is a flow whose step stores n state keys of the trigger's value.
@@ -235,17 +171,14 @@ func TestFailedForEachSettlesEveryElement(t *testing.T) {
 	}
 }
 
-// Old versions make room, and a flow that is not active can be deleted.
-func TestVersionsMakeRoomAndFlowsAreDeleted(t *testing.T) {
+// A flow that is not active can be deleted.
+func TestFlowsAreDeleted(t *testing.T) {
 	r := newRig(t)
 	r.install("acme", flowOf(notifyStep))
 	r.finish("acme", r.begin("acme", "k", "l1")) // the first version keeps a run
-	version := func(n int) string { return strings.Replace(flowOf(notifyStep), "1.0.0", fmt.Sprintf("2.0.%d", n), 1) }
-	for n := range 40 {
-		r.apply("acme", 201, version(n))
-	}
+	r.apply("acme", 201, strings.Replace(flowOf(notifyStep), "1.0.0", "2.0.0", 1))
 	list := r.want(200, "GET", "/v1/tenants/acme/flows?name=f", nil)
-	if list.str("flows", 0, "live", "version") != "1.0.0" || list.str("flows", 0, "latest", "version") != "2.0.39" {
+	if list.str("flows", 0, "live", "version") != "1.0.0" || list.str("flows", 0, "latest", "version") != "2.0.0" {
 		t.Fatalf("flows = %s", list.Raw)
 	}
 	// active: not deleted
@@ -369,21 +302,10 @@ func TestPurgeLeavesNoNameInJobs(t *testing.T) {
 	}
 }
 
-// The limits on expressions and state keys, at their edges.
-func TestExpressionAndStateEdges(t *testing.T) {
+// The limit on the state keys of a flow, at its edge.
+func TestStateKeyEdges(t *testing.T) {
 	r := newRig(t)
 	r.want(201, "PUT", "/v1/tenants/acme", nil)
-	many := func(n int) string {
-		return flowOf(notifyStep + "    description: '" + strings.Repeat("{{ trigger.a }}", n) + "'\n")
-	}
-	r.apply("acme", 201, many(499)) // and the one of with
-	if x := r.apply("acme", 422, many(500)); x.code() != "expression_form" {
-		t.Errorf("501 expressions = %s", x.Raw)
-	}
-	big := flowOf(notifyStep + "    description: '" + strings.Repeat("x", 256<<10) + "'\n")
-	if x := r.do("POST", "/v1/tenants/acme/flows", map[string]any{"document": big}); x.Status != 400 {
-		t.Errorf("large document = %d", x.Status)
-	}
 	// 100 keys over the versions of one flow, not 101
 	r.want(204, "PUT", "/v1/tenants/acme/secrets/brand_key", map[string]any{"value": "key-of-acme"})
 	small := map[string]any{"lead": "l1", "big": "v"}
@@ -396,22 +318,6 @@ func TestExpressionAndStateEdges(t *testing.T) {
 	r.use("acme", writes("c", 1))
 	if x := r.finish("acme", r.beginWith("acme", "c", small)); x.str("failure", "code") != "state_too_large" {
 		t.Fatalf("101st key = %s", x.Raw)
-	}
-}
-
-// A service flow's condition is CEL, never the loose comparison, which writes
-// out whatever it reads.
-func TestConditionsAreNotTheLegacyComparison(t *testing.T) {
-	r := newRig(t)
-	r.want(201, "PUT", "/v1/tenants/acme", nil)
-	if x := r.apply("acme", 422, flowOf(notifyStep+"    when: 'trigger_lead == l1'\n")); x.code() != "expression_form" {
-		t.Errorf("bare words = %s", x.Raw)
-	}
-	r.want(204, "PUT", "/v1/tenants/acme/secrets/brand_key", map[string]any{"value": "key-of-acme"})
-	r.use("acme", flowOf(notifyStep+"  - id: b\n    uses: platform/notify@1\n    depends_on: [a]\n    when: 'results.a.ok == \"true\"'\n    with: { lead: l2 }\n"))
-	x := r.finish("acme", r.begin("acme", "k", "l1"))
-	if x.str("status") != "succeeded" || r.plat.calledBy("acme") != 1 {
-		t.Fatalf("a boolean equalled text: %s", x.Raw)
 	}
 }
 

@@ -128,6 +128,9 @@ func (e *Engine) SetSecret(ctx context.Context, t core.TenantID, name string, va
 	if err := e.ServiceTenant(t); err != nil {
 		return err
 	}
+	if err := e.checkQuota(ctx, t); err != nil {
+		return err
+	}
 	if err := e.serviceSecrets.Set(ctx, e.secretKey(t, name), value); err != nil {
 		return core.Wrap(core.CodeInternal, err)
 	}
@@ -198,6 +201,8 @@ func (e *Engine) PurgeTenant(ctx context.Context, t core.TenantID) (err error) {
 		return err //nolint:wrapcheck // *core.Error
 	}
 	removed = true
+	e.health.set(t, nil)
+	e.meter.forget(t)
 	return nil
 }
 
@@ -214,10 +219,13 @@ func SecretsDir(root string) string { return filepath.Join(root, "secrets") }
 
 func (e *Engine) secretsDir() string { return SecretsDir(e.Config.Root) }
 
-// CheckPlatform fails when no service tenant could be made: the platform
-// pack is not configured or not installed.
+// CheckPlatform fails when no service tenant could be served: the platform
+// pack is not configured or not installed, or a template of it is refused.
 func (e *Engine) CheckPlatform() error {
-	_, err := e.platformCapabilities()
+	if _, err := e.platformCapabilities(); err != nil {
+		return err
+	}
+	_, err := e.Templates(e.Config.Platform)
 	return err
 }
 
@@ -255,6 +263,7 @@ func (e *Engine) PurgeRuns(ctx context.Context, t core.TenantID) (int, error) {
 	if err := e.Store.DeleteRuns(ctx, t, ids, cutoff); err != nil {
 		return 0, err //nolint:wrapcheck // *core.Error
 	}
+	e.meter.stale(t)
 	return len(ids), nil
 }
 
@@ -268,11 +277,10 @@ func (e *Engine) ForeignTenants(ctx context.Context) ([]core.TenantID, error) {
 	}
 	var out []core.TenantID
 	for _, t := range all {
+		// A mark that cannot be read is a service tenant's: the start-up
+		// pass reports it, and the others are served.
 		_, service, err := e.Policy(t)
-		if err != nil {
-			return nil, err
-		}
-		if service {
+		if err != nil || service {
 			continue
 		}
 		if t == e.Config.Tenant {

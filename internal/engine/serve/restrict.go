@@ -9,8 +9,6 @@ import (
 	"hop.top/flo/internal/access/restrict"
 	"hop.top/flo/internal/core"
 	"hop.top/flo/internal/store/tenants"
-	"hop.top/flo/spec"
-	"hop.top/flo/spec/node"
 )
 
 // Activation gates (Config.ActivationGate).
@@ -46,15 +44,6 @@ func (e *Engine) Policy(tenant core.TenantID) (restrict.Policy, bool, error) {
 		return restrict.Policy{}, false, err //nolint:wrapcheck // *core.Error
 	}
 	return restrict.Policy{Pack: mark.Pack, Profile: e.Config.Engine}, true, nil
-}
-
-// admitDocument is the executor's look at a flow before it expands it.
-func (e *Engine) admitDocument(tenant core.TenantID, f *spec.Flow) error {
-	p, ok, err := e.Policy(tenant)
-	if err != nil || !ok {
-		return err
-	}
-	return violation(p.Document(f))
 }
 
 // Limits are the run limits of a tenant: none of its own but for a service
@@ -103,23 +92,6 @@ func violation(vs []restrict.Violation) error {
 		out = out.WithDetail("step", v.Step)
 	}
 	return out
-}
-
-// checkPlan is the executor's look at a run's flow before any step of it
-// runs: the version on record against the nodes as they resolve now.
-func (e *Engine) checkPlan(ctx context.Context, tenant core.TenantID, f *spec.Flow, steps []spec.Step, bundle string) error {
-	p, ok, err := e.Policy(tenant)
-	if err != nil || !ok {
-		return err
-	}
-	vs := p.Flow(f, steps, func(ref string) (*node.Spec, string, string, error) {
-		n, err := e.Nodes.Registry.Resolve(ctx, core.NodeScope{Tenant: tenant, Bundle: bundle}, ref)
-		if err != nil {
-			return nil, "", "", err //nolint:wrapcheck // *core.Error
-		}
-		return n.Spec, string(n.Source.Layer), n.Source.Pack, nil
-	})
-	return violation(vs)
 }
 
 // guardedRunner is the last check before anything is executed: under a

@@ -34,7 +34,7 @@ func Reconcile(ctx context.Context, d ReconcileDeps) ([]core.RunID, error) {
 	var fixed []core.RunID
 	var errs []error
 	for _, t := range tenants {
-		ids, err := reconcileTenant(ctx, d, t)
+		ids, err := ReconcileTenant(ctx, d, t)
 		fixed = append(fixed, ids...)
 		if err != nil {
 			errs = append(errs, err)
@@ -43,7 +43,8 @@ func Reconcile(ctx context.Context, d ReconcileDeps) ([]core.RunID, error) {
 	return fixed, errors.Join(errs...)
 }
 
-func reconcileTenant(ctx context.Context, d ReconcileDeps, t core.TenantID) ([]core.RunID, error) {
+// ReconcileTenant is Reconcile of one tenant.
+func ReconcileTenant(ctx context.Context, d ReconcileDeps, t core.TenantID) ([]core.RunID, error) {
 	pending, err := d.Jobs.List(ctx, core.JobFilter{
 		Type: core.JobRunAdvance, Tenant: t, Statuses: []core.JobStatus{core.JobPending, core.JobActive},
 	})

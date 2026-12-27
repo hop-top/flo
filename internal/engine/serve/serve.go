@@ -2,11 +2,10 @@ package serve
 
 import (
 	"context"
+	"errors"
 	"os"
 	"time"
 
-	"hop.top/flo/internal/core"
-	"hop.top/flo/internal/jobs"
 	"hop.top/flo/internal/version"
 )
 
@@ -37,6 +36,12 @@ func (e *Engine) Serve(ctx context.Context) error {
 	if err := e.CheckSecretsKey(ctx); err != nil {
 		return err
 	}
+	if e.Config.Platform != "" {
+		// A template that is unreasonable stops the service here.
+		if _, err := e.Templates(e.Config.Platform); err != nil {
+			return err
+		}
+	}
 	if err := e.startup(ctx); err != nil {
 		if ctx.Err() != nil {
 			return nil //nolint:nilerr // stopped while starting: the pass was cut short, not faulty
@@ -44,6 +49,16 @@ func (e *Engine) Serve(ctx context.Context) error {
 		return err
 	}
 	e.Config.Logger.Info("engine serving", "root", e.Config.Root, "tenant", e.Config.Tenant, "pollers", e.pollers())
+	retrying, stopRetrying := context.WithCancel(ctx)
+	retried := make(chan struct{})
+	go func() {
+		defer close(retried)
+		e.retryTenants(retrying)
+	}()
+	defer func() {
+		stopRetrying()
+		<-retried
+	}()
 	e.ready.Store(true)
 	defer e.ready.Store(false)
 	if err := e.Worker.Serve(ctx); err != nil {
@@ -56,36 +71,6 @@ func (e *Engine) Serve(ctx context.Context) error {
 // Ready reports that Serve has finished its start-up pass and is claiming
 // jobs.
 func (e *Engine) Ready() bool { return e.ready.Load() }
-
-// startService brings the service tenants up to date: grants follow the
-// installed platform pack, and what is past its retention goes.
-func (e *Engine) startService(ctx context.Context, ts []core.TenantID) error {
-	if err := e.Store.Registry().SweepRemoved(); err != nil {
-		return err //nolint:wrapcheck // *core.Error
-	}
-	for _, t := range ts {
-		_, service, err := e.Policy(t)
-		if err != nil {
-			return err
-		}
-		if !service {
-			continue
-		}
-		if e.Config.Platform != "" {
-			caps, err := e.platformCapabilities()
-			if err != nil {
-				return err
-			}
-			if err := e.syncService(ctx, t, caps); err != nil {
-				return err
-			}
-		}
-		if _, err := e.PurgeRuns(ctx, t); err != nil {
-			return err
-		}
-	}
-	return nil
-}
 
 func (e *Engine) pollers() int {
 	if e.Config.Pollers > 0 {
@@ -105,36 +90,30 @@ func (e *Engine) tenantShare() int {
 	return max(1, e.pollers()/4)
 }
 
+// startup is the start-up pass, tenant by tenant. A service marks a tenant
+// that fails and goes on; an engine of the operator's own stops.
 func (e *Engine) startup(ctx context.Context) error {
 	if _, err := e.Queue.ReleaseStaleClaims(ctx); err != nil {
 		return err //nolint:wrapcheck // *core.Error
 	}
-	if _, err := jobs.Reconcile(ctx, jobs.ReconcileDeps{
-		Tenants: e.Services.Tenants, Runs: e.Services.Runs, Jobs: e.Queue, Resumer: e.Services.Resumer, Approvals: e.Services.Approvals,
-		Starter: e.Services.Starter,
-	}); err != nil {
-		return err //nolint:wrapcheck // *core.Error
-	}
-	if err := e.Scheduler.Reconcile(ctx); err != nil {
-		return err //nolint:wrapcheck // *core.Error
-	}
-	if err := e.Calendar.Reconcile(ctx); err != nil {
+	if err := e.Store.Registry().SweepRemoved(); err != nil {
 		return err //nolint:wrapcheck // *core.Error
 	}
 	ts, err := e.Services.Tenants.List(ctx)
 	if err != nil {
 		return err //nolint:wrapcheck // *core.Error
 	}
-	if err := e.startService(ctx, ts); err != nil {
-		return err
-	}
+	var errs []error
 	for _, t := range ts {
-		if err := e.Approvals.EnsurePoll(ctx, t); err != nil {
-			return err //nolint:wrapcheck // *core.Error
+		if err := e.takeUp(ctx, t); err != nil {
+			errs = append(errs, err)
 		}
-		if err := e.Pruner.Ensure(ctx, t); err != nil {
-			return err //nolint:wrapcheck // *core.Error
+		if ctx.Err() != nil {
+			return ctx.Err() //nolint:wrapcheck // the caller's own cancellation
 		}
 	}
-	return nil
+	if e.Config.Platform != "" {
+		return nil
+	}
+	return errors.Join(errs...)
 }

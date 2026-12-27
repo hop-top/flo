@@ -126,17 +126,3 @@ func TestStrictKeyQueuesAStuckRun(t *testing.T) {
 		t.Fatalf("jobs = %+v", jobs)
 	}
 }
-
-// Vars bound for one version never start another.
-func TestStartExpectedVersion(t *testing.T) {
-	f, ctx := setup(t, "")
-	r := keyed(nil)
-	r.Expect = "h0"
-	if res, err := f.Starter.Start(ctx, r); !core.IsCode(err, core.CodeFlowVersionConflict) || !core.FailureOf(err).Err().Retryable() {
-		t.Fatalf("res = %+v, %v", res, err)
-	}
-	r.Expect = "h1"
-	if res, err := f.Starter.Start(ctx, r); err != nil || !res.Created {
-		t.Fatalf("res = %+v, %v", res, err)
-	}
-}

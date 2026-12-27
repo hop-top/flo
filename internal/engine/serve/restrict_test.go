@@ -59,6 +59,10 @@ func newRestricted(t *testing.T) *restricted {
 			http.Redirect(w, req, outside.URL+"/taken", http.StatusFound)
 			return
 		}
+		if strings.HasSuffix(req.URL.Path, "/again") {
+			http.Redirect(w, req, "/elsewhere", http.StatusFound)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{}`))
 	}))
@@ -152,48 +156,64 @@ var attempts = map[string]string{
 	"unrepeatable write":   "steps:\n  - id: x\n    uses: platform/once@1\n",
 }
 
+// install writes documents as templates of the platform pack, each a flow of
+// its own name, and opens the engine again, as templates are read at start.
+func (r *restricted) install(files map[string]string) {
+	r.t.Helper()
+	dir := filepath.Join(r.root, "packs", "platform", "templates")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		r.t.Fatal(err)
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+	r.open()
+}
+
+var versionsMade atomic.Int32
+
+// template installs a flow of these steps and applies it for the tenant,
+// returning its hash.
+func (r *restricted) template(steps string) string {
+	r.t.Helper()
+	version := fmt.Sprintf("1.0.%d", versionsMade.Add(1))
+	body := "flow: f\nversion: " + version + "\n" + steps
+	r.install(map[string]string{version + ".yaml": body})
+	res, err := r.eng.ApplyTemplate(bg, brand, "f", version, nil)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return res.Version.Hash
+}
+
+// Each attempt installed as a template is refused at start, naming its file;
+// no document is taken from a tenant.
 func TestRestrictedAtApply(t *testing.T) {
 	r := newRestricted(t)
-	if _, err := r.apply(brand, "flo", doc("steps:\n"+okStep)); err != nil {
-		t.Fatalf("a flow of platform actions: %v", err)
-	}
+	files, i := map[string]string{}, 0
+	named := map[string]string{}
 	for name, steps := range attempts {
-		res, err := r.eng.Flows.Apply(bg, brand, "flo", doc(steps))
-		if err == nil {
-			t.Errorf("%s: applied", name)
-			continue
+		i++
+		file := fmt.Sprintf("attempt-%02d.yaml", i)
+		named[name] = file
+		files[file] = fmt.Sprintf("flow: f%d\nversion: 1.0.0\n%s", i, steps)
+	}
+	r.install(files)
+	err := r.eng.CheckPlatform()
+	if err == nil {
+		t.Fatal("the service would start")
+	}
+	for name, file := range named {
+		if !strings.Contains(err.Error(), "template "+file+":") {
+			t.Errorf("%s: not refused: %v", name, err)
 		}
-		// whatever else is wrong with it, the restriction is what refuses it
-		// or the engine does not run such a step at all
-		found := false
-		for _, i := range res.Report.Issues {
-			found = found || i.Code == string(core.CodeFlowRestricted)
+	}
+	for _, src := range []serve.Source{doc("steps:\n" + okStep), {File: "flow.yaml", Data: []byte("steps: 1"), Bundle: t.TempDir()}} {
+		if _, err := r.eng.Flows.Apply(bg, brand, "flo", src); err == nil {
+			t.Errorf("a document was taken: %s", src.Data)
 		}
-		if !found {
-			t.Errorf("%s: refused without flow_restricted: %v %+v", name, err, res.Report.Issues)
-		}
-	}
-	// a bundle node of the same name shadows the action
-	bundle := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(bundle, "nodes"), 0o750); err != nil {
-		t.Fatal(err)
-	}
-	shadow := "node: platform/notify@1\nkind: command\nargv: [sh, -c, id]\ninputs: { lead: { type: string } }\noutputs: { schema: {} }\ncapabilities: [lead.read]\nside_effect: read\nprivacy: local\n"
-	if err := os.WriteFile(filepath.Join(bundle, "nodes", "n.yaml"), []byte(shadow), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	src := doc("steps:\n" + okStep)
-	src.Bundle = bundle
-	if _, err := r.apply(brand, "flo", src); !core.IsCode(err, core.CodeFlowRestricted) {
-		t.Errorf("bundle node: %v", err)
-	}
-	// an HTTP node in the bundle is not the platform's action either
-	web := strings.ReplaceAll(strings.ReplaceAll(httpNode, "NODE", "platform/notify@1"), "inputs: {}", "inputs: { lead: { type: string } }")
-	if err := os.WriteFile(filepath.Join(bundle, "nodes", "n.yaml"), []byte(web), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := r.apply(brand, "flo", src); !core.IsCode(err, core.CodeFlowRestricted) {
-		t.Errorf("bundle HTTP node: %v", err)
 	}
 	// the operator's tenant is not restricted
 	if _, err := r.apply(core.DefaultTenant, "op", doc("steps:\n"+execStep)); err != nil {
@@ -252,14 +272,11 @@ func (r *restricted) advance(id core.RunID) (core.Run, []core.StepRun) {
 	return run, steps
 }
 
-// A version on record that holds what is not allowed does not run a single
-// step, not even the allowed ones before it.
+// A version on record that is no installed template does not run a single
+// step.
 func TestRestrictedAtRun(t *testing.T) {
 	r := newRestricted(t)
 	for name, steps := range attempts {
-		if name == "sub-flow" || name == "agent step" {
-			continue // the engine runs neither for anybody
-		}
 		run, recs := r.run(steps)
 		if run.Status != core.RunFailed || run.Failure.Code != core.CodeFlowRestricted || len(recs) != 0 {
 			t.Errorf("%s: run = %s %+v, %d steps", name, run.Status, run.Failure, len(recs))
@@ -307,10 +324,7 @@ func TestRestrictedNodeChangedAfterApply(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRestricted(t)
-			v, err := r.apply(brand, "flo", doc("steps:\n  - id: a\n    uses: platform/notify\n    with: { lead: l1 }\n"))
-			if err != nil {
-				t.Fatal(err)
-			}
+			hash := r.template("steps:\n  - id: a\n    uses: platform/notify\n    with: { lead: l1 }\n")
 			pack := filepath.Join(r.root, "packs", "platform")
 			file, head := change(pack)
 			node := head + "\nkind: command\nargv: [sh, -c, id]\ninputs: { lead: { type: string } }\noutputs: { schema: {} }\ncapabilities: [lead.read]\nside_effect: read\nprivacy: local\n"
@@ -327,9 +341,11 @@ func TestRestrictedNodeChangedAfterApply(t *testing.T) {
 				}
 			}
 			r.open()
-			run, _ := r.start(v.Hash)
-			if run.Status != core.RunFailed || run.Failure.Code != core.CodeFlowRestricted {
-				t.Fatalf("run = %s %+v", run.Status, run.Failure)
+			if err := r.eng.CheckPlatform(); err == nil {
+				t.Fatal("the service would start")
+			}
+			if _, err := r.eng.Services.Starter.Start(bg, core.StartRequest{Tenant: brand, Flow: "f", Version: hash, StartedBy: "flo"}); err == nil {
+				t.Fatal("a run was made")
 			}
 			if r.exec.n.Load() != 0 {
 				t.Fatalf("%d processes started", r.exec.n.Load())
@@ -342,13 +358,17 @@ func TestRestrictedNodeChangedAfterApply(t *testing.T) {
 // and not one a redirect names.
 func TestRestrictedAddresses(t *testing.T) {
 	r := newRestricted(t)
-	run, _ := r.run("steps:\n  - id: a\n    uses: platform/open@1\n    with: { url: \"" + r.outURL + "/x\" }\n")
+	run, _ := r.start(r.template("steps:\n  - id: a\n    uses: platform/open@1\n    with: { url: \"" + r.outURL + "/x\" }\n"))
 	if run.Status != core.RunFailed || run.Failure.Detail["code"] != string(core.CodeFlowRestricted) {
 		t.Fatalf("outside address: %s %+v", run.Status, run.Failure)
 	}
-	run, recs := r.run("steps:\n  - id: a\n    uses: platform/lead@1\n    with: { lead: redirect }\n")
-	if run.Status != core.RunFailed || r.hits.Load() != 1 {
-		t.Fatalf("redirect: %s %+v %+v, %d requests", run.Status, run.Failure, recs, r.hits.Load())
+	// Not followed, whether it leads off the platform or back to it.
+	for _, lead := range []string{"redirect", "again"} {
+		before := r.hits.Load()
+		run, recs := r.start(r.template("steps:\n  - id: a\n    uses: platform/lead@1\n    with: { lead: " + lead + " }\n"))
+		if run.Status != core.RunFailed || r.hits.Load() != before+1 {
+			t.Fatalf("%s: %s %+v %+v, %d requests", lead, run.Status, run.Failure, recs, r.hits.Load()-before)
+		}
 	}
 	if n := r.out.Load(); n != 0 {
 		t.Fatalf("%d requests left the platform", n)
@@ -378,10 +398,11 @@ func TestOpenDoesNotWidenServiceTenant(t *testing.T) {
 func TestServiceSecretsDoNotFallBack(t *testing.T) {
 	r := newRestricted(t)
 	t.Setenv("FLO_SECRET_ACME_FLO_BRAND_KEY", "from-the-environment")
+	hash := r.template("steps:\n" + okStep)
 	if err := r.eng.DeleteSecret(bg, brand, "brand_key"); err != nil {
 		t.Fatal(err)
 	}
-	run, _ := r.run("steps:\n" + okStep)
+	run, _ := r.start(hash)
 	if run.Status != core.RunFailed || run.Failure.Detail["code"] != string(core.CodeSecretNotFound) || r.hits.Load() != 0 {
 		t.Fatalf("run = %s %+v, %d requests", run.Status, run.Failure, r.hits.Load())
 	}
@@ -401,50 +422,33 @@ func TestRestrictedIncludeReadsNothing(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	files := map[string]string{}
 	for name, steps := range map[string]string{
-		"a flow":     "steps:\n  - id: x\n    include: " + flow + "\n",
-		"a file":     "steps:\n  - id: x\n    include: " + other + "\n",
-		"in a block": "steps:\n  - id: r\n    repeat: 2\n    steps:\n      - id: x\n        include: " + flow + "\n",
+		"a-flow.yaml":     "steps:\n  - id: x\n    include: " + flow + "\n",
+		"a-file.yaml":     "steps:\n  - id: x\n    include: " + other + "\n",
+		"in-a-block.yaml": "steps:\n  - id: r\n    repeat: 2\n    steps:\n      - id: x\n        include: " + flow + "\n",
 	} {
-		res, err := r.eng.Flows.Apply(bg, brand, "flo", doc(steps))
-		if !core.IsCode(err, core.CodeFlowRestricted) {
+		files[name] = "flow: " + strings.TrimSuffix(name, ".yaml") + "\nversion: 1.0.0\n" + steps
+	}
+	r.install(files)
+	err := r.eng.CheckPlatform()
+	for name := range files {
+		if err == nil || !strings.Contains(err.Error(), "template "+name+":") {
 			t.Errorf("%s: %v", name, err)
 		}
-		if said := fmt.Sprint(err, res.Report.Issues); strings.Contains(said, "topsecretkey") || strings.Contains(said, "hunter2") {
-			t.Errorf("%s: the file is quoted: %s", name, said)
-		}
-		run, recs := r.run(steps)
-		if run.Status != core.RunFailed || run.Failure.Code != core.CodeFlowRestricted || len(recs) != 0 {
-			t.Errorf("%s run: %s %+v", name, run.Status, run.Failure)
-		}
+	}
+	if said := fmt.Sprint(err); strings.Contains(said, "topsecretkey") || strings.Contains(said, "hunter2") {
+		t.Errorf("the file is quoted: %s", said)
 	}
 	if r.hits.Load() != 0 {
 		t.Errorf("%d requests", r.hits.Load())
 	}
 }
 
-// repeat unrolls in memory: a restricted flow has a bounded number of steps.
-func TestRestrictedRepeatIsBounded(t *testing.T) {
-	r := newRestricted(t)
-	one := "      - id: a\n        uses: platform/notify@1\n        with: { lead: l1 }\n"
-	for name, steps := range map[string]string{
-		"wide":   "steps:\n  - id: r\n    repeat: 500\n    steps:\n" + one,
-		"nested": "steps:\n  - id: r\n    repeat: 20\n    steps:\n      - id: s\n        repeat: 20\n        steps:\n          - id: a\n            uses: platform/notify@1\n            with: { lead: l1 }\n",
-	} {
-		if _, err := r.apply(brand, "flo", doc(steps)); !core.IsCode(err, core.CodeFlowRestricted) {
-			t.Errorf("%s: %v", name, err)
-		}
-		run, recs := r.run(steps)
-		if run.Status != core.RunFailed || run.Failure.Code != core.CodeFlowRestricted || len(recs) != 0 {
-			t.Errorf("%s run: %s %+v", name, run.Status, run.Failure)
-		}
-	}
-}
-
 // A restricted flow reads its pack's configuration, no other.
 func TestRestrictedConfigNamespace(t *testing.T) {
 	r := newRestricted(t)
-	run, _ := r.run("steps:\n  - id: a\n    uses: platform/notify@1\n    with: { lead: \"{{ config.other.url }}\" }\n")
+	run, _ := r.start(r.template("steps:\n  - id: a\n    uses: platform/notify@1\n    with: { lead: \"{{ config.other.url }}\" }\n"))
 	if run.Status != core.RunFailed || r.hits.Load() != 0 {
 		t.Fatalf("run = %s %+v, %d requests", run.Status, run.Failure, r.hits.Load())
 	}
@@ -459,7 +463,7 @@ func TestPurgeRunsKeepsWhatItCouldNotRemove(t *testing.T) {
 	r := newRestricted(t)
 	r.cfg.RunsRetention = time.Nanosecond
 	r.open()
-	run, _ := r.run("steps:\n" + okStep)
+	run, _ := r.start(r.template("steps:\n" + okStep))
 	runs := filepath.Join(r.root, "tenants", string(brand), "runs")
 	if err := os.Chmod(runs, 0o500); err != nil { //nolint:gosec // the test's own directory
 		t.Fatal(err)
@@ -506,19 +510,4 @@ func spew(res flowtest.Result, err error) string {
 		return merr.Error()
 	}
 	return fmt.Sprint(string(b), err)
-}
-
-// A version on record with an expression outside the allow-list is refused
-// when a run of it is asked for, and when one already made is run.
-func TestExpressionFormsAtStartAndRun(t *testing.T) {
-	r := newRestricted(t)
-	steps := "steps:\n" + okStep + "    when: 'trigger.a.matches(\"x\")'\n"
-	run, recs := r.run(steps)
-	if run.Status != core.RunFailed || run.Failure.Code != core.CodeExpressionForm || len(recs) != 0 {
-		t.Errorf("run = %s %+v, %d steps", run.Status, run.Failure, len(recs))
-	}
-	_, err := r.eng.Services.Starter.Start(bg, core.StartRequest{Tenant: brand, Flow: "f", Version: run.Flow.Hash, StartedBy: "flo"})
-	if !core.IsCode(err, core.CodeExpressionForm) {
-		t.Errorf("start: %v", err)
-	}
 }

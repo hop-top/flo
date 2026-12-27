@@ -132,14 +132,22 @@ func (s *Syncer) Reconcile(ctx context.Context) error {
 		return err //nolint:wrapcheck // port error passes through
 	}
 	for _, t := range tenants {
-		recs, err := s.Triggers.ListTriggers(ctx, t, "")
-		if err != nil {
-			return err //nolint:wrapcheck // port error passes through
+		if err := s.ReconcileTenant(ctx, t); err != nil {
+			return err
 		}
-		for _, rec := range recs {
-			if err := s.Ensure(ctx, rec); err != nil {
-				return err
-			}
+	}
+	return nil
+}
+
+// ReconcileTenant is Reconcile of one tenant.
+func (s *Syncer) ReconcileTenant(ctx context.Context, t core.TenantID) error {
+	recs, err := s.Triggers.ListTriggers(ctx, t, "")
+	if err != nil {
+		return err //nolint:wrapcheck // port error passes through
+	}
+	for _, rec := range recs {
+		if err := s.Ensure(ctx, rec); err != nil {
+			return err
 		}
 	}
 	return nil

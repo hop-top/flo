@@ -19,6 +19,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -133,6 +134,12 @@ func (s *Server) handle(pattern string, h handler) {
 		status, body, err := h(ctx, r)
 		if err != nil {
 			status, body = s.failure(err)
+			var ce *core.Error
+			if errors.As(err, &ce) {
+				if after, ok := ce.Detail["retry_after"].(int); ok {
+					w.Header().Set("Retry-After", strconv.Itoa(after))
+				}
+			}
 		}
 		write(w, status, body)
 		// The route and the tenant; never headers, bodies or queries.
@@ -215,20 +222,37 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) bool {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return false
 	}
-	ok := true
+	ready := false
 	switch r.URL.Path {
 	case "/healthz":
+		write(w, http.StatusOK, probe{Status: "ok"})
+		return true
 	case "/readyz":
-		ok = s.eng.Ready()
+		ready = s.eng.Ready()
 	default:
 		return false
 	}
-	if ok {
-		write(w, http.StatusOK, map[string]string{"status": "ok"})
-	} else {
-		write(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
+	if !ready {
+		write(w, http.StatusServiceUnavailable, probe{Status: "unavailable"})
+		return true
 	}
+	// A tenant that could not be taken up does not make the service
+	// unready. Which tenant is told with the token only.
+	out := probe{Status: "ok"}
+	failed := s.eng.FailedTenants()
+	out.Failed = len(failed)
+	if s.authorized(r) {
+		out.Tenants = failed
+	}
+	write(w, http.StatusOK, out)
 	return true
+}
+
+// probe is the body of a health probe.
+type probe struct {
+	Status  string                `json:"status"`
+	Failed  int                   `json:"failed,omitempty"`
+	Tenants []serve.TenantFailure `json:"failed_tenants,omitempty"`
 }
 
 // authorized compares digests, so the time taken says nothing of the token.
@@ -292,6 +316,10 @@ func (s *Server) failure(err error) (int, errorBody) {
 		// The message may name files of the server.
 		s.log.Error("api: failed", "error", err)
 		return http.StatusInternalServerError, problem("internal", "internal error", core.TransienceUnknown)
+	case ce.Code == core.CodeStartRate:
+		return http.StatusTooManyRequests, body
+	case ce.Code == core.CodeStorageQuota:
+		return http.StatusInsufficientStorage, body
 	case ce.Code == core.CodeFlowRestricted || ce.Code == core.CodeInvalidFlow || unprocessable(ce.Code):
 		return http.StatusUnprocessableEntity, body
 	case ce.Exit() == core.ExitUsage:
@@ -312,7 +340,7 @@ func (s *Server) failure(err error) (int, errorBody) {
 // but that the flow cannot be run with.
 func unprocessable(c core.Code) bool {
 	switch c {
-	case core.CodeEvalError, core.CodeUnresolvedRef, core.CodeExpressionLimit, core.CodeExpressionForm, core.CodeRunLimit, core.CodeInputInvalid:
+	case core.CodeEvalError, core.CodeUnresolvedRef, core.CodeExpressionLimit, core.CodeRunLimit, core.CodeInputInvalid:
 		return true
 	}
 	return false

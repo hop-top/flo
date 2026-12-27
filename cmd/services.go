@@ -190,6 +190,9 @@ func engineConfig(root *kitcli.Root) (serve.Config, error) {
 	}
 	cfg.ExprConfig = exprConfig(root)
 	cfg.Platform = setting(root, "FLO_API_PACK", configAPIPack)
+	if err := tenantLimits(root, &cfg); err != nil {
+		return serve.Config{}, err
+	}
 	cfg.ActivationGate = setting(root, "FLO_ENGINE_ACTIVATION_GATE", configActivationGate)
 	if cfg.RunsRetention, err = durationSetting(root, "FLO_RUNS_RETENTION", configRunsRetention); err != nil {
 		return serve.Config{}, err
@@ -354,6 +357,33 @@ func engineAlive() error {
 	if !ok || !st.Alive() {
 		return core.New(core.CodeEngineUnreachable, "no engine is serving, so nothing would advance the run").
 			WithSuggestion("start one with `flo engine serve`, or run without --wait")
+	}
+	return nil
+}
+
+// tenantLimits reads what one service tenant may use. Unset takes the
+// engine's default, 0 sets no limit.
+func tenantLimits(root *kitcli.Root, cfg *serve.Config) error {
+	for _, l := range []struct {
+		env, key string
+		set      func(int64)
+	}{
+		{"FLO_API_STORAGE_QUOTA", configStorageQuota, func(n int64) { cfg.StorageQuota = n }},
+		{"FLO_API_START_RATE", configStartRate, func(n int64) { cfg.StartRate = int(n) }},
+		{"FLO_API_START_BURST", configStartBurst, func(n int64) { cfg.StartBurst = int(n) }},
+	} {
+		raw := setting(root, l.env, l.key)
+		if raw == "" {
+			continue
+		}
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n < 0 || n > 1<<50 {
+			return core.Errorf(core.CodeUsage, "%s: %q is not a whole number of 0 or more", l.key, raw)
+		}
+		if n == 0 {
+			n = -1
+		}
+		l.set(n)
 	}
 	return nil
 }

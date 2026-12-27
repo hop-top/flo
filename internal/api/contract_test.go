@@ -10,7 +10,7 @@ import (
 
 	"hop.top/flo/internal/access/restrict"
 	"hop.top/flo/internal/core"
-	"hop.top/flo/spec/cel"
+	"hop.top/flo/internal/engine/serve"
 )
 
 // documented reads the limit table of the contract: row name to value.
@@ -49,6 +49,8 @@ func number(t *testing.T, s string) int64 {
 		t.Fatalf("%q is not a number", s)
 	}
 	switch unit {
+	case "GiB":
+		v <<= 30
 	case "KiB":
 		v <<= 10
 	case "MiB":
@@ -62,10 +64,13 @@ func number(t *testing.T, s string) int64 {
 func TestDocumentedLimits(t *testing.T) {
 	p := restrict.Policy{}.Limits()
 	code := map[string]int64{
-		"Flow document":          restrict.MaxDocumentBytes,
-		"Text of one expression": cel.MaxExprBytes,
-		"Parts (literals, names, fields, operators) of one expression":  cel.MaxExprNodes,
-		"Expressions of one flow":                                       cel.MaxExpressions,
+		"Template file":                                                 restrict.MaxDocumentBytes,
+		"Triggers of one template":                                      restrict.MaxTriggers,
+		"Schedules of a template fire at most every":                    int64(restrict.MinScheduleInterval),
+		"CEL cost of one expression when a template is read":            restrict.MaxDryCost,
+		"Vars of one template":                                          restrict.MaxVars,
+		"Widest `max_length` of a value":                                restrict.MaxValueLength,
+		"Widest `max_items` of a list value":                            restrict.MaxValueItems,
 		"CEL cost of one rendering (an expression, or all of a `with`)": int64(p.Expr.Cost), //nolint:gosec // a small constant
 		"Size built or returned by one rendering":                       int64(p.Expr.ValueBytes),
 		"Rendered concurrency group":                                    core.MaxGroupName,
@@ -84,8 +89,9 @@ func TestDocumentedLimits(t *testing.T) {
 		"Wait before a retry, `Retry-After` included":        int64(p.MaxBackoff),
 		"Time of one attempt":                                int64(p.MaxStepTimeout),
 		"Attempts of one run in flight":                      int64(p.MaxParallel),
-		"Flows of a tenant":                                  restrict.MaxFlows,
-		"Versions of one flow":                               restrict.MaxVersions,
+		"Storage of one tenant, by default":                  serve.DefaultStorageQuota,
+		"Runs of one tenant started in an hour, by default":  serve.DefaultStartRate,
+		"Runs of one tenant started at once, by default":     serve.DefaultStartBurst,
 		"Trigger fires kept":                                 restrict.MaxFires,
 		"Trigger event log":                                  restrict.MaxEngineLog,
 	}
@@ -113,7 +119,7 @@ func TestDocumentedLimits(t *testing.T) {
 		"A request has " + requestTimeout.String() + " of work",
 		"Headers are at most " + strconv.Itoa(maxHeaderBytes>>10) + " KiB",
 		"at most " + strconv.Itoa(MaxBody>>20) + " MiB; unknown fields are refused",
-		"maxLength: " + strconv.Itoa(maxDocument),
+		"maxLength: " + strconv.Itoa(maxFlowName),
 	} {
 		if !strings.Contains(text, said) {
 			t.Errorf("the contract does not say %q", said)

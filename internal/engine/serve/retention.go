@@ -32,6 +32,11 @@ func (e *Engine) pruneRecordings(ctx context.Context, tenant core.TenantID, _ ti
 // (the active one, else the newest) asks for. Flows that say nothing are
 // left out.
 func (e *Engine) recordingRetention(ctx context.Context, tenant core.TenantID) (map[string]time.Duration, error) {
+	// A service tenant's stored documents are not read here: its recordings
+	// keep the default.
+	if _, service, err := e.Policy(tenant); err != nil || service {
+		return nil, err
+	}
 	flows, err := e.Services.Flows.ListFlows(ctx, tenant)
 	if err != nil {
 		return nil, err //nolint:wrapcheck // *core.Error

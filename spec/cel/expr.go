@@ -1,8 +1,6 @@
 package cel
 
 import (
-	"errors"
-	"fmt"
 	"slices"
 	"sort"
 	"strings"
@@ -20,8 +18,6 @@ type Expr struct {
 	out    *celgo.Type
 	refs   Refs
 	limits Limits
-	// read: the expression reads a value as it is (allow-list only).
-	read bool
 }
 
 // Refs are the declared names an expression reads, found in the checked
@@ -59,11 +55,6 @@ func (e *Env) Compile(src string) (*Expr, error) {
 // compile compiles expr, which starts at byte offset off of field; error
 // positions are reported in field.
 func (e *Env) compile(expr, field string, off int) (*Expr, Errors) {
-	// Before anything reads it: the size bounds what follows.
-	if e.limits.AllowList && len(expr) > MaxExprBytes {
-		line, col := lineCol(field, off)
-		return nil, Errors{{Code: CodeForm, Msg: fmt.Sprintf("the expression is longer than %d bytes", MaxExprBytes), Line: line, Col: col}}
-	}
 	norm, edits := normalizeRefs(expr, e.known)
 	at := func(line, col int) (int, int) {
 		o := off + mapBack(edits, offsetOf(norm, line, col))
@@ -73,33 +64,20 @@ func (e *Env) compile(expr, field string, off int) (*Expr, Errors) {
 	if iss != nil && iss.Err() != nil {
 		return nil, issueErrors(iss, at, CodeSyntax, nil)
 	}
-	var form shape
-	if e.limits.AllowList {
-		// On the parsed text: the type checker sees allowed forms only.
-		native := parsed.NativeRep()
-		var err error
-		if form, err = e.checkForms(native.Expr()); err != nil {
-			var fe formError
-			errors.As(err, &fe)
-			loc := native.SourceInfo().GetStartLocation(fe.id)
-			line, col := at(loc.Line(), loc.Column())
-			return nil, Errors{{Code: CodeForm, Msg: fe.msg, Line: line, Col: col}}
-		}
-	}
 	calls := callNames(parsed)
 	checked, iss := e.env.Check(parsed)
 	if iss != nil && iss.Err() != nil {
 		return nil, issueErrors(iss, at, CodeType, calls)
 	}
 	prg, err := e.env.Program(checked,
-		celgo.CostTracking(charger{conversions: e.limits.AllowList}), celgo.CostLimit(e.limits.Cost), celgo.InterruptCheckFrequency(interruptEvery))
+		celgo.CostTracking(charger{conversions: e.limits.PriceConversions}), celgo.CostLimit(e.limits.Cost), celgo.InterruptCheckFrequency(interruptEvery))
 	if err != nil {
 		line, col := lineCol(field, off)
 		return nil, Errors{{Code: CodeType, Msg: err.Error(), Line: line, Col: col}}
 	}
 	refs := collectRefs(checked)
 	refs.Namespaces = slices.DeleteFunc(refs.Namespaces, func(n string) bool { return !e.declares(n) })
-	return &Expr{src: expr, prg: prg, out: checked.OutputType(), refs: refs, limits: e.limits, read: form.read}, nil
+	return &Expr{src: expr, prg: prg, out: checked.OutputType(), refs: refs, limits: e.limits}, nil
 }
 
 func issueErrors(iss *celgo.Issues, at func(int, int) (int, int), code string, calls map[string]bool) Errors {

@@ -109,7 +109,10 @@ func TestKilledServiceFinishesTheRun(t *testing.T) {
 		"FLO_PACKS_PLATFORM_URL="+platform.URL)
 	e.installPack("platform")
 
-	first := e.startAPI()
+	templates := filepath.Join(e.root(), "packs", "platform", "templates")
+	if err := os.MkdirAll(templates, 0o750); err != nil {
+		t.Fatal(err)
+	}
 	flow := `flow: chain
 version: 1.0.0
 steps:
@@ -121,14 +124,14 @@ steps:
     with: { lead: two }
     depends_on: [one]
 `
-	doc, err := json.Marshal(map[string]string{"document": flow})
-	if err != nil {
+	if err := os.WriteFile(filepath.Join(templates, "chain.yaml"), []byte(flow), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	first := e.startAPI()
 	for _, c := range [][3]string{
 		{"PUT", "/v1/tenants/acme", ""},
 		{"PUT", "/v1/tenants/acme/secrets/brand_key", `{"value":"k"}`},
-		{"POST", "/v1/tenants/acme/flows", string(doc)},
+		{"POST", "/v1/tenants/acme/flows", `{"template":"chain","version":"1.0.0"}`},
 		{"POST", "/v1/tenants/acme/flows/chain/activate", ""},
 	} {
 		if status, body := first.do(c[0], c[1], c[2]); status >= 300 {

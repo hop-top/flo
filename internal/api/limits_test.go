@@ -18,7 +18,6 @@ import (
 	"hop.top/kit/go/core/identity"
 	secretlocal "hop.top/kit/go/storage/secret/local"
 
-	"hop.top/flo/internal/access/restrict"
 	"hop.top/flo/internal/api"
 	"hop.top/flo/internal/core"
 	"hop.top/flo/internal/engine/serve"
@@ -154,21 +153,6 @@ func TestOneTenantCannotTakeEveryWorker(t *testing.T) {
 	}
 }
 
-func TestRetryAndTimeoutBounds(t *testing.T) {
-	r := newRig(t)
-	r.want(201, "PUT", "/v1/tenants/acme", nil)
-	for name, extra := range map[string]string{
-		"attempts": "    retry: { max_attempts: 11 }\n",
-		"backoff":  "    retry: { max_attempts: 2, backoff: 2h }\n",
-		"timeout":  "    timeout: 3m\n",
-	} {
-		x := r.want(422, "POST", "/v1/tenants/acme/flows", map[string]any{"document": flowOf(notifyStep + extra)})
-		if x.code() != "flow_restricted" {
-			t.Errorf("%s = %s", name, x.Raw)
-		}
-	}
-}
-
 // numbers is a list of n numbers, as a trigger gives it.
 func numbers(n int) []any {
 	out := make([]any, n)
@@ -224,37 +208,21 @@ func TestRunDataIsBounded(t *testing.T) {
 	}
 }
 
-func TestFlowsAndVersionsAreBounded(t *testing.T) {
-	r := newRig(t)
+func TestFlowsAreListedInPages(t *testing.T) {
+	name := func(i int) string { return fmt.Sprintf("g%03d", i) }
+	r := newRig(t, func(c *serve.Config) {
+		for i := range 60 {
+			writeTemplate(t, c.Root, name(i)+".yaml", "flow: "+name(i)+"\nversion: 1.0.0\n"+notifyStep)
+		}
+	})
 	r.want(201, "PUT", "/v1/tenants/acme", nil)
-	apply := func(name string, version, status int) resp {
-		doc := fmt.Sprintf("flow: %s\nversion: %d.0.0\n%s", name, version, notifyStep)
-		return r.want(status, "POST", "/v1/tenants/acme/flows", map[string]any{"document": doc})
-	}
-	// with no run on record, the oldest version makes room
-	for i := range restrict.MaxVersions + 1 {
-		apply("f", i, 201)
-	}
-	apply("f", restrict.MaxVersions, 200) // one it holds is still answered
-	// versions with runs are kept: then the flow is full
-	r.want(204, "PUT", "/v1/tenants/acme/secrets/brand_key", map[string]any{"value": "key-of-acme"})
-	for i := range restrict.MaxVersions {
-		r.want(200, "POST", "/v1/tenants/acme/flows/f/activate", map[string]any{"version": fmt.Sprintf("%d.0.0", i+1)})
-		r.finish("acme", r.begin("acme", fmt.Sprint(i), "l1"))
-	}
-	if x := apply("f", 1000, 409); x.code() != "too_many" {
-		t.Fatalf("version over the limit = %s", x.Raw)
-	}
-	for i := range restrict.MaxFlows - 1 {
-		apply(fmt.Sprintf("g%03d", i), 1, 201)
-	}
-	if x := apply("h", 1, 409); x.code() != "too_many" {
-		t.Fatalf("flow over the limit = %s", x.Raw)
+	for i := range 60 {
+		r.want(201, "POST", "/v1/tenants/acme/flows", map[string]any{"template": name(i), "version": "1.0.0"})
 	}
 	var names []string
 	page := r.want(200, "GET", "/v1/tenants/acme/flows", nil)
 	for pages := 1; ; pages++ {
-		if len(page.list("flows")) > 50 || pages > 3 {
+		if len(page.list("flows")) > 50 || pages > 2 {
 			t.Fatalf("page %d of %d flows", pages, len(page.list("flows")))
 		}
 		for i := range page.list("flows") {
@@ -265,8 +233,8 @@ func TestFlowsAndVersionsAreBounded(t *testing.T) {
 		}
 		page = r.want(200, "GET", "/v1/tenants/acme/flows?cursor="+page.str("next_cursor"), nil)
 	}
-	if len(names) != restrict.MaxFlows || names[0] != "f" || names[99] != "g098" {
-		t.Fatalf("%d names, first %v", len(names), names[0])
+	if len(names) != 60 || names[0] != "g000" || names[59] != "g059" {
+		t.Fatalf("%d names: %v", len(names), names)
 	}
 	if x := r.want(200, "GET", "/v1/tenants/acme/flows?limit=2", nil); len(x.list("flows")) != 2 || x.str("next_cursor") == "" {
 		t.Fatalf("limit=2: %s", x.Raw)
@@ -313,15 +281,14 @@ func TestValuesCannotChangeTheEndpoint(t *testing.T) {
 	}
 }
 
-// A group that cannot be rendered is refused at apply where it can be told,
-// else by the start, never as a fault of the server.
+// A group that cannot be rendered is refused at start-up where it can be
+// told, else by the start of a run, never as a fault of the server.
 func TestGroupExpression(t *testing.T) {
-	r := newRig(t)
-	r.want(201, "PUT", "/v1/tenants/acme", nil)
 	bad := flowOf("concurrency: { group: '{{ results.a }}' }\n" + notifyStep)
-	if x := r.want(422, "POST", "/v1/tenants/acme/flows", map[string]any{"document": bad}); x.code() != "invalid_flow" {
-		t.Fatalf("apply = %s", x.Raw)
+	if err := openWith(t, map[string]string{"bad.yaml": bad}); err == nil || !strings.Contains(err.Error(), "bad.yaml") {
+		t.Fatalf("start = %v", err)
 	}
+	r := newRig(t)
 	r.install("globex", flowOf("concurrency: { group: '{{ trigger.nope }}' }\n"+notifyStep))
 	x := r.want(422, "POST", "/v1/tenants/globex/flows/f/runs", start("k", "l1"))
 	if x.code() != "unresolved_ref" {
@@ -329,37 +296,17 @@ func TestGroupExpression(t *testing.T) {
 	}
 }
 
-func TestInvalidAndRefusedFlows(t *testing.T) {
-	r := newRig(t)
-	r.want(201, "PUT", "/v1/tenants/acme", nil)
-	for name, c := range map[string]struct{ doc, code string }{
-		"unknown trigger key": {flowOf("on:\n  - schedule: { cron: '0 * * * *' }\n" + notifyStep), "invalid_flow"},
-		"unknown node":        {flowOf("steps:\n  - id: a\n    uses: platform/nope@1\n"), "node_not_found"},
-		"exec":                {flowOf("steps:\n  - id: a\n    kind: exec\n    exec: { argv: [id] }\n"), "flow_restricted"},
-		"built-in":            {flowOf("steps:\n  - id: a\n    uses: flo/dedupe@1\n    with: { items: [], key: '{{ item }}' }\n"), "flow_restricted"},
-	} {
-		x := r.want(422, "POST", "/v1/tenants/acme/flows", map[string]any{"document": c.doc})
-		if x.code() != c.code {
-			t.Errorf("%s = %s, want %s: %s", name, x.code(), c.code, x.Raw)
-		}
-	}
-}
-
 // A repeat that leaves inputs out is answered with its run.
 func TestRepeatWithoutInputs(t *testing.T) {
 	r := newRig(t)
-	doc := flowOf("vars:\n  who: { type: string, required: true }\n  n: { type: integer, default: 2 }\n" + notifyStep)
-	r.install("acme", doc)
+	r.install("acme", flowOf(notifyStep))
 	body := start("k", "l1")
-	body["vars"] = map[string]any{"who": "ann"}
 	body["trigger"].(map[string]any)["kind"] = "event"
 	body["trigger"].(map[string]any)["event_id"] = "e1"
 	id := r.want(201, "POST", "/v1/tenants/acme/flows/f/runs", body).str("run", "id")
 	for name, again := range map[string]map[string]any{
-		"the key alone":   {"idempotency_key": "k"},
-		"the same vars":   {"idempotency_key": "k", "vars": map[string]any{"who": "ann"}},
-		"a default given": {"idempotency_key": "k", "vars": map[string]any{"n": 2}},
-		"all of it":       body,
+		"the key alone": {"idempotency_key": "k"},
+		"all of it":     body,
 	} {
 		x := r.do("POST", "/v1/tenants/acme/flows/f/runs", again)
 		if x.Status != 200 || x.str("run", "id") != id {
@@ -367,8 +314,6 @@ func TestRepeatWithoutInputs(t *testing.T) {
 		}
 	}
 	for name, again := range map[string]map[string]any{
-		"another var":     {"idempotency_key": "k", "vars": map[string]any{"who": "bob"}},
-		"another default": {"idempotency_key": "k", "vars": map[string]any{"n": 3}},
 		"another kind":    {"idempotency_key": "k", "trigger": map[string]any{"kind": "manual"}},
 		"another event":   {"idempotency_key": "k", "trigger": map[string]any{"event_id": "e2"}},
 		"another payload": {"idempotency_key": "k", "trigger": map[string]any{"payload": map[string]any{}}},
