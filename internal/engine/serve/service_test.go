@@ -36,7 +36,7 @@ func TestStartupResyncsGrants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(node, []byte(strings.Replace(string(b), "[lead.read]", "[lead.read, lead.more]", 1)), 0o600); err != nil {
+	if err := os.WriteFile(node, []byte(strings.Replace(string(b), "[lead.read]", "[lead.read, lead.more]", 1)), 0o600); err != nil { //nolint:gosec // the test's own copy
 		t.Fatal(err)
 	}
 	r.open()

@@ -176,7 +176,7 @@ func (s *fileSink) trim(path string, keep int64) (*count, error) {
 		}
 	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	if err := os.WriteFile(tmp, b, 0o600); err != nil { //nolint:gosec // validated path
 		return nil, core.Wrap(core.CodeInternal, err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
