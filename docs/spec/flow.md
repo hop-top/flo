@@ -282,6 +282,15 @@ flow's own `x-*` keys are not templated by the spec. Triggers' `when` and
 - Every other value in `with` that is a mapping or list is walked and its
   string leaves rendered by the same two rules.
 
+### 4.3.1 Limits
+
+Every rendering has a CEL cost limit and a size limit, and stops when its
+context ends; over a limit the step or run fails with `expression_limit`.
+Defaults: 100,000,000 cost units and 64 MiB; a service tenant has less
+(see [`service-api.yaml`](service-api.yaml)). `concurrency.group` is rendered
+when a run starts, so it reads `trigger` and vars only, and is at most 1024
+bytes. An expression that reads nothing is checked when the flow is validated.
+
 ### 4.4 Conditions (`when`, `until`)
 
 A condition is a CEL expression returning a boolean; the value may be
