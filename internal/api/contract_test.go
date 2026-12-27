@@ -74,6 +74,7 @@ func TestDocumentedLimits(t *testing.T) {
 		"Step and element records of one run":                           int64(p.MaxRecords),
 		"Data one run keeps: step inputs, outputs, raw responses, element items, returns, state writes and its state snapshot": int64(p.MaxRunBytes),
 		"Returns of one version":                             restrict.MaxReturns,
+		"Returns of one run, together":                       int64(p.MaxResultBytes),
 		"State keys of one version":                          restrict.MaxStateKeys,
 		"State keys of one flow, over all runs and versions": int64(p.MaxStateKeys),
 		"State of one flow, over all runs and versions":      int64(p.MaxStateBytes),

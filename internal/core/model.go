@@ -271,6 +271,9 @@ type RunFinish struct {
 
 // RunFilter selects runs for listing. Zero fields do not filter.
 type RunFilter struct {
+	// Brief leaves out what a run keeps of its values: vars, the trigger's
+	// payload, the state snapshot and the result. For what reads many runs.
+	Brief    bool
 	Flow     string
 	Statuses []RunStatus
 	Group    string

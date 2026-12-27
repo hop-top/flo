@@ -764,10 +764,16 @@ func (t *turn) returns(ctx context.Context) (any, error) {
 	}
 	slices.Sort(keys)
 	out := map[string]any{}
+	size := 0
 	for _, k := range keys {
 		v, err := t.p.returns[k].RenderContext(ctx, act)
 		if err != nil {
 			return nil, core.CELFailure(core.CodeEvalError, fmt.Errorf("returns.%s: %w", k, err))
+		}
+		if max := t.p.limits.MaxResultBytes; max > 0 {
+			if size += cel.ValueSize(v, max); size > max {
+				return nil, core.Errorf(core.CodeRunLimit, "the run's returns are larger than %d bytes", max)
+			}
 		}
 		// Before the next is rendered.
 		if err := t.hold(v); err != nil {

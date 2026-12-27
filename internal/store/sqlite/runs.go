@@ -159,6 +159,36 @@ func (s *RunStore) GetRun(ctx context.Context, tenant core.TenantID, id core.Run
 	return loadRun(ctx, q, id)
 }
 
+// briefRun is a run's document without the values it keeps, so that reading
+// many runs does not read them.
+const briefRun = `json_remove(doc, '$.vars', '$.trigger.payload', '$.state_snapshot', '$.result') AS doc`
+
+// briefStep is a step record without its values.
+const briefStep = `json_remove(doc, '$.inputs', '$.output', '$.raw', '$.plan', '$.element.item') AS doc`
+
+// RunView returns a run and its step records without the values they keep:
+// what shows where a run stands.
+func (s *Store) RunView(ctx context.Context, tenant core.TenantID, id core.RunID) (core.Run, []core.StepRun, error) {
+	q, err := s.read(ctx, tenant)
+	if err != nil {
+		return core.Run{}, nil, err
+	}
+	var doc string
+	err = q.QueryRowContext(ctx, `SELECT `+briefRun+` FROM runs WHERE id = ?`, string(id)).Scan(&doc)
+	if errors.Is(err, sql.ErrNoRows) {
+		return core.Run{}, nil, notFoundRun(id)
+	}
+	if err != nil {
+		return core.Run{}, nil, internal(err)
+	}
+	r, err := decRun(doc)
+	if err != nil {
+		return core.Run{}, nil, err
+	}
+	steps, err := queryColumn(ctx, q, briefStep, "steps", []string{"run_id = ?"}, []any{string(id)}, "seq ASC", 0, decStep)
+	return r, steps, err
+}
+
 // ListRuns implements core.RunStore.
 func (s *RunStore) ListRuns(ctx context.Context, tenant core.TenantID, f core.RunFilter) ([]core.Run, error) {
 	q, err := s.s.read(ctx, tenant)
@@ -182,12 +212,21 @@ func (s *RunStore) ListRuns(ctx context.Context, tenant core.TenantID, f core.Ru
 			args = append(args, string(st))
 		}
 	}
-	return queryDocs(ctx, q, "runs", where, args, "seq DESC", f.Limit, decRun)
+	column := "doc"
+	if f.Brief {
+		column = briefRun
+	}
+	return queryColumn(ctx, q, column, "runs", where, args, "seq DESC", f.Limit, decRun)
 }
 
 // queryDocs runs a SELECT of the doc column and decodes each row.
 func queryDocs[T any](ctx context.Context, q execer, table string, where []string, args []any, order string, limit int, f func(string) (T, error)) ([]T, error) {
-	query := `SELECT doc FROM ` + table
+	return queryColumn(ctx, q, "doc", table, where, args, order, limit, f)
+}
+
+// queryColumn is queryDocs over what column makes of the doc.
+func queryColumn[T any](ctx context.Context, q execer, column, table string, where []string, args []any, order string, limit int, f func(string) (T, error)) ([]T, error) {
+	query := `SELECT ` + column + ` FROM ` + table
 	if len(where) > 0 {
 		query += ` WHERE ` + strings.Join(where, " AND ")
 	}

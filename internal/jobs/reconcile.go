@@ -55,7 +55,7 @@ func reconcileTenant(ctx context.Context, d ReconcileDeps, t core.TenantID) ([]c
 		has[j.Key] = true
 	}
 	runs, err := d.Runs.ListRuns(ctx, t, core.RunFilter{
-		Statuses: []core.RunStatus{core.RunQueued, core.RunRunning, core.RunAwaitingApproval}, Limit: 1 << 20,
+		Statuses: []core.RunStatus{core.RunQueued, core.RunRunning, core.RunAwaitingApproval}, Limit: 1 << 20, Brief: true,
 	})
 	if err != nil {
 		return nil, err //nolint:wrapcheck // port error passes through

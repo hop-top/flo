@@ -22,7 +22,7 @@ func (s *Store) Drop(t core.TenantID) error {
 }
 
 // PageRuns returns one page of runs matching f (Flow and Statuses; Limit is
-// the page size), newest first, after the position before (0: from the
+// the page size), without the values they keep, newest first, after the position before (0: from the
 // newest). next is the position of the following page, 0 on the last.
 // Positions are insertion numbers, never reused: runs made or purged between
 // two pages make no run repeat or go missing.
@@ -35,7 +35,7 @@ func (s *Store) PageRuns(ctx context.Context, tenant core.TenantID, f core.RunFi
 	if limit <= 0 {
 		limit = defaultListLimit
 	}
-	query := `SELECT seq, doc FROM runs WHERE 1 = 1`
+	query := `SELECT seq, ` + briefRun + ` FROM runs WHERE 1 = 1`
 	var args []any
 	if before > 0 {
 		query, args = query+` AND seq < ?`, append(args, before)
@@ -91,7 +91,7 @@ func (s *Store) ExpiredRuns(ctx context.Context, tenant core.TenantID, cutoff ti
 	if err != nil {
 		return nil, err
 	}
-	old, err := queryDocs(ctx, q, "runs",
+	old, err := queryColumn(ctx, q, briefRun, "runs",
 		[]string{"status IN ('succeeded', 'failed', 'cancelled')", "created_at < ?"}, []any{cutoff.UnixNano()}, "seq", 0, decRun)
 	if err != nil {
 		return nil, err
