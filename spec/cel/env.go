@@ -32,26 +32,40 @@ var celReserved = map[string]bool{
 // Env compiles expressions against the flow-spec namespaces. It is safe
 // for concurrent use.
 type Env struct {
-	env   *celgo.Env
-	known map[string]bool // step ids, for hyphenated results.<id> references
+	env    *celgo.Env
+	known  map[string]bool // step ids, for hyphenated results.<id> references
+	limits Limits
+	// vars are the flow's vars declared by bare name.
+	vars map[string]bool
 }
+
+// declares reports a name an expression reads from the activation; a
+// comprehension's own variable is none.
+func (e *Env) declares(name string) bool { return name == "in" || isNamespace(name) || e.vars[name] }
 
 // NewEnv returns an environment with the namespaces of flow spec §4.2 and
 // no flow vars.
-func NewEnv() (*Env, error) { return newEnv(nil, nil) }
+func NewEnv(opts ...Option) (*Env, error) { return newEnv(nil, nil, opts) }
 
 // EnvForFlow returns an environment that also declares the flow's vars by
 // bare name (typed where the flow declares a type) and knows the flow's
 // step ids, so results.<id> accepts ids with "-".
-func EnvForFlow(f *spec.Flow) (*Env, error) {
-	return newEnv(f.Vars, collectStepIDs(f.Steps, nil))
+func EnvForFlow(f *spec.Flow, opts ...Option) (*Env, error) {
+	return newEnv(f.Vars, collectStepIDs(f.Steps, nil), opts)
 }
 
-func newEnv(vars map[string]spec.VarDef, ids []string) (*Env, error) {
+// library are the options every environment starts from.
+func library() []celgo.EnvOption {
+	return []celgo.EnvOption{ext.Lists(), ext.Strings(ext.StringsMaxPrecision(maxPrecision)),
+		celgo.RegexProgramSizeLimit(maxRegexProgram)}
+}
+
+func newEnv(vars map[string]spec.VarDef, ids []string, o []Option) (*Env, error) {
+	limits := optionsOf(o).limits
 	dyn := celgo.MapType(celgo.StringType, celgo.DynType)
-	opts := []celgo.EnvOption{ext.Lists(), ext.Strings(),
+	opts := append(library(),
 		celgo.Variable("item", celgo.DynType), celgo.Variable("index", celgo.IntType),
-		celgo.Variable("out", celgo.DynType)}
+		celgo.Variable("out", celgo.DynType))
 	for _, ns := range mapNamespaces {
 		if ns == "in" {
 			ns = inAlias
@@ -63,13 +77,18 @@ func newEnv(vars map[string]spec.VarDef, ids []string) (*Env, error) {
 		names = append(names, n)
 	}
 	sort.Strings(names)
+	declared := map[string]bool{}
 	for _, n := range names {
 		if celReserved[n] || isNamespace(n) {
 			continue
 		}
+		declared[n] = true
 		opts = append(opts, celgo.Variable(n, varType(vars[n])))
 	}
 	env, err := celgo.NewEnv(opts...)
+	if err == nil {
+		env, err = guarded(env, limits)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("cel env: %w", err)
 	}
@@ -77,16 +96,19 @@ func newEnv(vars map[string]spec.VarDef, ids []string) (*Env, error) {
 	for _, id := range ids {
 		known[id] = true
 	}
-	return &Env{env: env, known: known}, nil
+	return &Env{env: env, known: known, limits: limits, vars: declared}, nil
 }
 
 func newTriggerEnv() (*Env, error) {
-	env, err := celgo.NewEnv(ext.Lists(), ext.Strings(),
-		celgo.Variable("trigger", celgo.MapType(celgo.StringType, celgo.DynType)))
+	env, err := celgo.NewEnv(append(library(),
+		celgo.Variable("trigger", celgo.MapType(celgo.StringType, celgo.DynType)))...)
+	if err == nil {
+		env, err = guarded(env, DefaultLimits)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("cel env: %w", err)
 	}
-	return &Env{env: env, known: map[string]bool{}}, nil
+	return &Env{env: env, known: map[string]bool{}, limits: DefaultLimits}, nil
 }
 
 func isNamespace(n string) bool {

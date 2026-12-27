@@ -1,6 +1,7 @@
 package cel
 
 import (
+	"context"
 	"strings"
 
 	celgo "cel.dev/cel-go/cel"
@@ -90,9 +91,14 @@ func (c *Condition) Expr() *Expr { return c.expr }
 // (step id to object), act["vars"] and act["in"] as spec.CondEnv does; a
 // CEL condition must evaluate to a bool.
 func (c *Condition) Eval(act Activation) (bool, error) {
+	return c.EvalContext(context.Background(), act)
+}
+
+// EvalContext is Eval, stopped when ctx ends.
+func (c *Condition) EvalContext(ctx context.Context, act Activation) (bool, error) {
 	switch {
 	case c.expr != nil:
-		v, err := c.expr.Eval(act)
+		v, err := c.expr.EvalContext(ctx, act)
 		if err != nil {
 			return false, err
 		}

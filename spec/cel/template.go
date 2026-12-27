@@ -1,6 +1,7 @@
 package cel
 
 import (
+	"context"
 	"strings"
 )
 
@@ -76,8 +77,18 @@ func (t *Template) Single() *Expr {
 // JSON (flow spec §4.3). An unresolvable reference is an *Error, never a
 // literal {{ }}.
 func (t *Template) Render(act Activation) (any, error) {
+	return t.RenderContext(context.Background(), act)
+}
+
+// RenderContext is Render, stopped when ctx ends. The limits bound all the
+// placeholders together, and the string they build.
+func (t *Template) RenderContext(ctx context.Context, act Activation) (any, error) {
+	return t.render(ctx, act, &meter{})
+}
+
+func (t *Template) render(ctx context.Context, act Activation, m *meter) (any, error) {
 	if x := t.Single(); x != nil {
-		return x.Eval(act)
+		return x.eval(ctx, act, m)
 	}
 	var b strings.Builder
 	for i, p := range t.parts {
@@ -85,11 +96,44 @@ func (t *Template) Render(act Activation) (any, error) {
 			b.WriteString(p.lit)
 			continue
 		}
-		v, err := t.exprs[i].Eval(act)
+		v, err := t.exprs[i].eval(ctx, act, m)
 		if err != nil {
 			return nil, err
 		}
-		b.WriteString(renderText(v))
+		text := renderText(v)
+		if max := t.exprs[i].limits.ValueBytes; b.Len()+len(text) > max {
+			return nil, limitError("the string is longer than %d bytes", max)
+		}
+		b.WriteString(text)
 	}
 	return b.String(), nil
 }
+
+// RenderPlaced renders the template as a string, passing each placeholder's
+// value through place with what was built before it.
+func (t *Template) RenderPlaced(ctx context.Context, act Activation, place func(before string, refs Refs, v any) (string, error)) (string, error) {
+	m := &meter{}
+	var b strings.Builder
+	for i, p := range t.parts {
+		if !p.isExpr {
+			b.WriteString(p.lit)
+			continue
+		}
+		v, err := t.exprs[i].eval(ctx, act, m)
+		if err != nil {
+			return "", err
+		}
+		text, err := place(b.String(), t.exprs[i].refs, v)
+		if err != nil {
+			return "", err
+		}
+		if max := t.exprs[i].limits.ValueBytes; b.Len()+len(text) > max {
+			return "", limitError("the string is longer than %d bytes", max)
+		}
+		b.WriteString(text)
+	}
+	return b.String(), nil
+}
+
+// TextOf renders a value the way a placeholder inside a string does.
+func TextOf(v any) string { return renderText(v) }

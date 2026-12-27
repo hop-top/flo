@@ -165,3 +165,27 @@ func asFloat(v any) (float64, bool) {
 	}
 	return 0, false
 }
+
+// CoerceGiven types only the vars the caller gave: what a repeated start is
+// compared on. A var the flow does not declare is a *VarError; a required
+// one left out is not.
+func CoerceGiven(f *spec.Flow, provided map[string]string) (map[string]any, error) {
+	out := make(map[string]any, len(provided))
+	names := make([]string, 0, len(provided))
+	for k := range provided {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	for _, k := range names {
+		def, ok := f.Vars[k]
+		if !ok {
+			return nil, &VarError{Msg: fmt.Sprintf("unknown var %q for flow %s; declare it under vars", k, f.Name)}
+		}
+		v, err := CoerceVar(k, def, provided[k])
+		if err != nil {
+			return nil, err
+		}
+		out[k] = v
+	}
+	return out, nil
+}
