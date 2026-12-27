@@ -7,8 +7,12 @@ make build
 
 ## Service API
 
-`flo api serve` runs the engine plus an HTTP API, for a host platform that
-installs ready-made flows for its customers and switches them on and off.
+`flo api serve` runs the engine plus an HTTP API, for a host platform whose
+operator installs ready-made flows that its customers switch on and off with a
+few values. **Flows written by customers are not supported in this stage:**
+one process serves every tenant, and a hostile flow document still finds ways
+through limits set inside a shared process. That takes a process per tenant
+with its own memory limit.
 It replaces `flo engine serve` for that data root. One process serves every
 tenant. Contract: [`docs/spec/service-api.yaml`](docs/spec/service-api.yaml)
 (OpenAPI 3.1).
@@ -21,6 +25,37 @@ export FLO_API_TOKEN="$(openssl rand -hex 32)"
 flo api serve --listen 127.0.0.1:8787
 ```
 
+**Templates.** A template is a flow file in the platform pack:
+`packs/platform/templates/welcome.yaml`. All are read at start.
+
+```yaml
+flow: welcome
+version: 1.0.0
+x-values: { greeting: { max_length: 120 } }   # a bound for each var
+vars: { greeting: { type: string, default: hello } }
+steps:
+  - id: send
+    uses: platform/notify@1
+    with: { lead: "{{ trigger.lead }} {{ vars.greeting }}" }
+```
+
+A tenant takes it by name and version, with its values, then switches it on:
+
+```sh
+B=http://127.0.0.1:8787/v1/tenants/brand-42
+H="Authorization: Bearer $FLO_API_TOKEN"
+curl -H "$H" -H 'Content-Type: application/json' $B/flows \
+  -d '{"template":"welcome","version":"1.0.0","values":{"greeting":"hi"}}'
+curl -H "$H" -X POST $B/flows/welcome/activate
+```
+
+**Upgrade.** Add the new version as a second file with a higher `version`,
+restart, then apply and activate it per tenant. Runs under way finish on
+theirs: keep the old file until none is left. A file edited in place is another
+template, and a tenant's stored flow then does not run until applied again.
+`GET .../flows` says which are `installed`. An unreasonable template stops the
+service from starting, with its file named; the contract lists the rules.
+
 | Setting | Default | |
 |---|---|---|
 | `--listen`, `api.listen` (`FLO_API_LISTEN`) | `127.0.0.1:8787` | loopback or private address, written out; no TLS |
@@ -31,6 +66,9 @@ flo api serve --listen 127.0.0.1:8787
 | `jobs.retention` | `runs.retention` here | |
 | `engine.pollers` (`FLO_ENGINE_POLLERS`) | `16` here, `4` elsewhere | workers |
 | `engine.tenant_share` (`FLO_ENGINE_TENANT_SHARE`) | a quarter of the workers with a platform pack | most jobs of one tenant at once |
+| `api.storage_quota` (`FLO_API_STORAGE_QUOTA`) | `2147483648` (2 GiB) | bytes one service tenant keeps on disk; `0` no limit |
+| `api.start_rate` (`FLO_API_START_RATE`) | `600` | runs one service tenant starts in an hour; `0` no limit |
+| `api.start_burst` (`FLO_API_START_BURST`) | `100` | of those, how many at once |
 | `api.share_data_root` (`FLO_API_SHARE_DATA_ROOT`) | `false` | serve a data root holding tenants the API did not make |
 | `FLO_SECRETS_KEY` | none | PEM Ed25519 private key: encrypts service tenants' secrets at rest; environment only |
 
@@ -56,27 +94,11 @@ plain secrets seals them once, at start, and leaves a sealed check value in
 stops with an error. A key cannot be changed or removed; a lost one means
 removing `secrets.check` and setting every secret again.
 
-**What its flows may hold.** Steps that use an action of the platform pack,
-with `when`, `for_each`, `repeat`, `retry`, manual, schedule and event
-triggers, unrolling to at most 200 steps, reading `config.<platform pack>`
-only. Retries, fan-out, data and counts are limited per tenant: see the
-contract. Refused (`flow_restricted`), at apply and again when a run starts:
-`include`, `exec`, `agent`, `human`, sub-flows, `check`, calendar triggers, another
-`run_as`, built-in, bundle, plugin, command and other packs' nodes.
-
-**Expressions.** A service tenant's expressions use a short list of forms:
-reading values, comparing them with scalars, boolean logic, arithmetic and a
-few string tests. No macros, regular expressions or list-building functions.
-Anything else is `expression_form`. The list and the reasons it is enough are
-in the contract. Node specs of the platform pack are the operator's and use
-the whole language.
-
 **The operator's own tenants** (made by the CLI) use the whole language under
 a cost and a size limit per rendering. Those limits are a safeguard against
 mistakes, not against an attacker: some functions can run or allocate far past
-them before they are counted. Do not let a customer write such a flow. Full
-expressions written by customers would need a process of their own with its
-own memory limit.
+them before they are counted. Do not let a customer write such a flow, or a
+template.
 
 **What a platform action must be.** An `http` node that declares `idempotent`
 or an `idempotency_key`, is not `irreversible` and asks no approval (so no
@@ -94,8 +116,14 @@ interrupted one is sent again with the same `Idempotency-Key`.
 **Workers.** A tenant holds at most its share of them and tenants are served
 in turns; a retry's wait holds none.
 
-**Not offered.** Retrying a finished run, webhook and
-calendar triggers, several replicas, TLS, metrics.
+**Purge.** `DELETE` of a tenant removes its files and its jobs, and holds up
+another tenant's writes for under 1s (measured on an Apple M4 Max: 0.66s with
+a 63 MiB jobs database, 0.7s or less at 2 GiB). Above 64 MiB the shared jobs
+database is not rewritten: the tenant's id and run ids can stay in its unused
+space until SQLite reuses it.
+
+**Not offered.** Flows written by customers, retrying a finished run, webhook
+and calendar triggers, several replicas, TLS, metrics.
 
 ## Running flows
 
