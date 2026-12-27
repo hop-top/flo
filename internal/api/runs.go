@@ -136,6 +136,7 @@ func (s *Server) startRun(ctx context.Context, r *http.Request, t core.TenantID)
 		return 0, nil, core.Errorf(core.CodeUsage, "idempotency_key is required; it and trigger.event_id have at most %d bytes", maxKey)
 	}
 	kind := specrun.TriggerKind(in.Trigger.Kind)
+	anyKind := kind == ""
 	switch kind {
 	case "":
 		kind = specrun.TriggerManual
@@ -157,7 +158,7 @@ func (s *Server) startRun(ctx context.Context, r *http.Request, t core.TenantID)
 		payload, _ = v.(map[string]any)
 	}
 	res, err := s.eng.Services.Starter.Start(ctx, core.StartRequest{
-		Tenant: t, Flow: name, Expect: bound, Vars: vars, IdemKey: in.IdemKey, StrictKey: true, StartedBy: s.eng.Config.Engine,
+		Tenant: t, Flow: name, Expect: bound, Vars: vars, IdemKey: in.IdemKey, StrictKey: true, StartedBy: s.eng.Config.Engine, AnyKind: anyKind,
 		Trigger: core.TriggerInfo{Kind: kind, EventID: in.Trigger.EventID, Payload: payload},
 	})
 	if err != nil {
@@ -205,7 +206,12 @@ func (s *Server) bindVars(ctx context.Context, t core.TenantID, name string, in 
 			text[k] = string(raw)
 		}
 	}
-	vars, err = specrun.ResolveVars(f, text)
+	if ok {
+		// A repeat is compared on what it gives: nothing is filled in.
+		vars, err = specrun.CoerceGiven(f, text)
+	} else {
+		vars, err = specrun.ResolveVars(f, text)
+	}
 	if err != nil {
 		return nil, "", core.Wrap(core.CodeInvalidVar, err)
 	}

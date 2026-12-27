@@ -12,9 +12,11 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	"hop.top/flo/internal/core"
 	"hop.top/flo/spec"
+	"hop.top/flo/spec/cel"
 	"hop.top/flo/spec/node"
 	specrun "hop.top/flo/spec/run"
 )
@@ -32,14 +34,56 @@ type Violation struct {
 	Step    string
 	Field   string
 	Message string
+	// Invalid marks a part that could not be read: the flow is invalid
+	// rather than refused.
+	Invalid bool
 }
 
 // Resolve finds the node a step uses: its spec, the layer that served it and,
 // for a pack, the pack.
 type Resolve func(ref string) (s *node.Spec, layer, pack string, err error)
 
-// MaxSteps is the most steps a flow of a service tenant unrolls to.
-const MaxSteps = 200
+// Limits of a service tenant.
+const (
+	// MaxSteps is the most steps a flow unrolls to, and the most step and
+	// element records one run makes.
+	MaxSteps = 200
+	// MaxItems is the most elements of one for_each.
+	MaxItems = 100
+	// MaxAttempts is the most attempts of a step, the first included.
+	MaxAttempts = 10
+	// MaxBackoff is the longest wait before a retry, one the platform asked
+	// for included.
+	MaxBackoff = time.Hour
+	// MaxStepTimeout is the longest one attempt may run.
+	MaxStepTimeout = 2 * time.Minute
+	// MaxExprCost is the CEL cost one rendering may spend.
+	MaxExprCost = 1_000_000
+	// MaxValueBytes is the largest value an expression builds or returns.
+	MaxValueBytes = 4 << 20
+	// MaxRunBytes is what the step inputs and outputs of one run may hold.
+	MaxRunBytes = 32 << 20
+	// MaxParallel is how many attempts of one run are in flight.
+	MaxParallel = 4
+	// MaxFlows is how many flows a tenant holds, MaxVersions how many
+	// versions of each.
+	MaxFlows    = 100
+	MaxVersions = 20
+	// MaxFires is how many trigger fires a tenant keeps, and MaxEngineLog the
+	// size its trigger event log is kept under.
+	MaxFires     = 1000
+	MaxEngineLog = 4 << 20
+)
+
+// Limits are the run limits of a service tenant.
+func (p Policy) Limits() core.RunLimits {
+	return core.RunLimits{
+		Expr:        cel.Limits{Cost: MaxExprCost, ValueBytes: MaxValueBytes},
+		MaxAttempts: MaxAttempts, MaxBackoff: MaxBackoff, MaxStepTimeout: MaxStepTimeout,
+		MaxItems: MaxItems, MaxRecords: MaxSteps, MaxRunBytes: MaxRunBytes,
+		MaxParallel: MaxParallel, YieldRetries: true,
+	}
+}
 
 // Document lists what must be refused before a flow is expanded or validated,
 // because doing either would already act on it: an include, which reads a
@@ -103,9 +147,12 @@ func (p Policy) Flow(f *spec.Flow, steps []spec.Step, resolve Resolve) []Violati
 	if f.RunAs != "" && f.RunAs != p.Profile {
 		add("", "run_as", "a flow of a service tenant runs as "+p.Profile)
 	}
+	unread := func(step, field, msg string) {
+		out = append(out, Violation{Step: step, Field: field, Message: msg, Invalid: true})
+	}
 	set, err := specrun.Decode(f)
 	if err != nil {
-		add("", "", err.Error())
+		unread("", "", err.Error())
 	} else {
 		for _, t := range set.Triggers {
 			switch t.Kind {
@@ -126,6 +173,17 @@ func (p Policy) Flow(f *spec.Flow, steps []spec.Step, resolve Resolve) []Violati
 			if s.Check != nil {
 				add(s.ID, "check", "check calls an address named by the flow")
 			}
+			if set, err := specrun.DecodeStep(s); err == nil { // else invalid_flow says so
+				if r := set.Retry; r != nil && r.MaxAttempts > MaxAttempts {
+					add(s.ID, "retry.max_attempts", fmt.Sprintf("at most %d attempts", MaxAttempts))
+				}
+				if r := set.Retry; r != nil && r.Backoff > MaxBackoff {
+					add(s.ID, "retry.backoff", fmt.Sprintf("a backoff is at most %s", MaxBackoff))
+				}
+				if set.Timeout > MaxStepTimeout {
+					add(s.ID, "timeout", fmt.Sprintf("a step runs at most %s", MaxStepTimeout))
+				}
+			}
 			switch {
 			case s.Exec != nil:
 				add(s.ID, "exec", "exec steps run a process")
@@ -138,7 +196,7 @@ func (p Policy) Flow(f *spec.Flow, steps []spec.Step, resolve Resolve) []Violati
 			default:
 				n, layer, pack, err := resolve(s.Uses)
 				if err != nil {
-					add(s.ID, "uses", err.Error())
+					unread(s.ID, "uses", err.Error())
 				} else if err := p.Node(n, layer, pack); err != nil {
 					add(s.ID, "uses", message(err))
 				}

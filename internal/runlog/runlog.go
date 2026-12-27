@@ -28,6 +28,9 @@ type Options struct {
 	// Bus is the bus events are published on; a new in-memory bus when nil.
 	// The log wraps it in a TeeBus with its file sink.
 	Bus bus.Bus
+	// EngineMax, when set, is the size a tenant's log of events of no run is
+	// kept under, by dropping its oldest half; zero sets none.
+	EngineMax func(core.TenantID) int64
 }
 
 // Log implements core.RunLog.
@@ -45,7 +48,7 @@ var _ core.RunLog = (*Log)(nil)
 // New returns a Log writing under opts.RunsDir.
 func New(opts Options) *Log {
 	l := &Log{notify: newNotifier()}
-	l.sink = &fileSink{dir: opts.RunsDir, counts: map[string]*count{}}
+	l.sink = &fileSink{dir: opts.RunsDir, counts: map[string]*count{}, engineMax: opts.EngineMax}
 	inner := opts.Bus
 	if inner == nil {
 		inner = bus.New()

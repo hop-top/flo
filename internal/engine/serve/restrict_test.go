@@ -3,6 +3,8 @@
 package serve_test
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +18,7 @@ import (
 
 	"hop.top/flo/internal/core"
 	"hop.top/flo/internal/engine/serve"
+	"hop.top/flo/internal/flowtest"
 )
 
 // noExec counts the processes the engine tries to start: a restricted tenant
@@ -465,4 +468,29 @@ func TestPurgeRunsKeepsWhatItCouldNotRemove(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(runs, string(run.ID)+".jsonl")); !os.IsNotExist(err) {
 		t.Fatalf("log: %v", err)
 	}
+}
+
+// serve runs the engine until it is ready, then stops it.
+func (r *restricted) serve() {
+	r.t.Helper()
+	ctx, cancel := context.WithCancel(bg)
+	done := make(chan error, 1)
+	go func() { done <- r.eng.Serve(ctx) }()
+	for end := time.Now().Add(20 * time.Second); !r.eng.Ready(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			r.t.Fatal("never ready")
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func spew(res flowtest.Result, err error) string {
+	b, merr := json.Marshal(res)
+	if merr != nil {
+		return merr.Error()
+	}
+	return fmt.Sprint(string(b), err)
 }

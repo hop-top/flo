@@ -14,6 +14,7 @@ import (
 
 	"hop.top/flo/internal/core"
 	"hop.top/flo/internal/engine/budget"
+	"hop.top/flo/internal/nodes/render"
 	"hop.top/flo/spec"
 	"hop.top/flo/spec/cel"
 	specrun "hop.top/flo/spec/run"
@@ -107,32 +108,47 @@ func (u *unit) runUnit(ctx context.Context) stepResult {
 		resume  *core.Resume
 		reasked bool
 	)
-	if u.rec.Status == core.StepWaiting {
+	if u.rec.Status == core.StepWaiting && u.rec.Reason == core.ReasonRetry {
+		if due := u.rec.RetryAt; due != nil && u.t.e.d.Clock.Now().Before(*due) {
+			return stepResult{status: core.StepWaiting, reason: core.ReasonRetry, waits: []waitRef{{retry: *due}}}
+		}
+	} else if u.rec.Status == core.StepWaiting {
 		var res stepResult
 		var done bool
 		if resume, reasked, res, done = u.resumeFrom(ctx); done {
 			return res
 		}
 	} else if u.sp.when != nil {
-		ok, err := u.sp.when.Eval(u.act)
+		ok, err := u.sp.when.EvalContext(ctx, u.act)
 		switch {
+		case err != nil && ctx.Err() != nil:
+			return u.stopped(ctx, nil)
 		case err != nil && u.absentRead(err):
 			return u.end(core.StepSkipped, core.ReasonUpstreamSkipped, nil, nil)
 		case err != nil:
-			return u.fail(core.Errorf(core.CodeEvalError, "when: %w", err))
+			return u.fail(core.CELFailure(core.CodeEvalError, fmt.Errorf("when: %w", err)))
 		case !ok:
 			return u.end(core.StepSkipped, core.ReasonWhenFalse, nil, nil)
 		}
 	}
-	in, inv, err := u.build()
+	fresh := u.rec.Inputs == nil
+	in, inv, err := u.build(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return u.stopped(ctx, nil)
+		}
 		if u.absentRead(err) {
 			return u.end(core.StepSkipped, core.ReasonUpstreamSkipped, nil, nil)
 		}
 		return u.fail(celError(err))
 	}
+	if fresh {
+		if err := u.t.hold(in); err != nil {
+			return u.fail(err)
+		}
+	}
 	u.rec.Inputs = in
-	if u.rec.Status != core.StepWaiting || u.rec.Reason == core.ReasonAdmissionDeferred {
+	if u.rec.Status != core.StepWaiting || u.rec.Reason == core.ReasonAdmissionDeferred || u.rec.Reason == core.ReasonRetry {
 		res, bound, ok := u.access(ctx, in)
 		if !ok {
 			return res
@@ -151,13 +167,7 @@ func (u *unit) absentRead(err error) bool {
 	return len(u.absent) > 0 && errors.As(err, &ce) && ce.Code == cel.CodeUnresolved
 }
 
-func celError(err error) *core.Error {
-	var ce *cel.Error
-	if errors.As(err, &ce) && ce.Code == cel.CodeUnresolved {
-		return core.Wrap(core.CodeUnresolvedRef, err)
-	}
-	return core.Wrap(core.CodeEvalError, err)
-}
+func celError(err error) *core.Error { return core.CELFailure(core.CodeEvalError, err) }
 
 // resumeFrom looks at a parked record and says how the step goes on. done
 // means res is the answer: the decision is not there yet, or it ends the step.
@@ -186,7 +196,7 @@ func (u *unit) resumeFrom(ctx context.Context) (resume *core.Resume, reasked boo
 }
 
 // build renders the step's inputs and fills an invocation (flow.md §4.3).
-func (u *unit) build() (map[string]any, core.Invocation, error) {
+func (u *unit) build(ctx context.Context) (map[string]any, core.Invocation, error) {
 	run, sp := u.t.run, u.sp
 	inv := core.Invocation{
 		Tenant: run.Tenant,
@@ -209,7 +219,7 @@ func (u *unit) build() (map[string]any, core.Invocation, error) {
 		}
 		in = map[string]any{}
 		if sp.with != nil {
-			v, err := sp.with.Render(u.act)
+			v, err := sp.with.RenderContext(ctx, u.act)
 			if err != nil {
 				return nil, inv, err //nolint:wrapcheck // classified by the caller
 			}
@@ -220,7 +230,7 @@ func (u *unit) build() (map[string]any, core.Invocation, error) {
 		}
 		inv.IdempotencyKey = u.idempotencyKey(in)
 	case core.StepKindExec:
-		v, err := sp.exec.Render(u.act)
+		v, err := sp.exec.RenderContext(ctx, u.act)
 		if err != nil {
 			return nil, inv, err //nolint:wrapcheck // classified by the caller
 		}
@@ -230,7 +240,7 @@ func (u *unit) build() (map[string]any, core.Invocation, error) {
 			inv.Timeout = inv.Exec.Timeout
 		}
 	case core.StepKindHuman:
-		v, err := sp.human.Render(u.act)
+		v, err := sp.human.RenderContext(ctx, u.act)
 		if err != nil {
 			return nil, inv, err //nolint:wrapcheck // classified by the caller
 		}
@@ -242,6 +252,9 @@ func (u *unit) build() (map[string]any, core.Invocation, error) {
 			inv.Human.OnTimeout = h.OnTimeout
 			inv.Human.Timeout, _ = spec.ParseDuration(h.Timeout)
 		}
+	}
+	if max := u.t.p.limits.MaxStepTimeout; max > 0 && render.Timeout(inv) > max {
+		inv.Timeout = max
 	}
 	norm, err := core.NormalizeJSON(in)
 	if err != nil {
@@ -311,8 +324,17 @@ func (u *unit) repeatable() bool {
 	return n != nil && (n.Spec.EffectiveIdempotent() || n.Spec.IdempotencyKey != "")
 }
 
-// maxAttempts is the step's retry bound, else the node's, else 1.
+// maxAttempts is the step's retry bound, else the node's, else 1, within the
+// run's limit.
 func (u *unit) maxAttempts() int {
+	n := u.declaredAttempts()
+	if max := u.t.p.limits.MaxAttempts; max > 0 {
+		n = min(n, max)
+	}
+	return n
+}
+
+func (u *unit) declaredAttempts() int {
 	if r := u.sp.set.Retry; r != nil {
 		return r.MaxAttempts
 	}
@@ -378,6 +400,7 @@ func (u *unit) attempts(ctx context.Context, inv core.Invocation, resume *core.R
 			Outcome: core.OutcomeFailed, Effect: core.EffectUnknown, Failure: core.FailureOf(pending.err),
 		})
 	}
+	rec.RetryAt = nil
 	for {
 		if pending != nil {
 			switch u.decide(pending, len(rec.Attempts), reasked) {
@@ -386,9 +409,15 @@ func (u *unit) attempts(ctx context.Context, inv core.Invocation, resume *core.R
 			case verdictFail:
 				return u.fail(pending.err)
 			}
+			wait := max(u.backoff(len(rec.Attempts)), retryAfter(pending.err))
+			if most := u.t.p.limits.MaxBackoff; most > 0 {
+				wait = min(wait, most)
+			}
+			if u.t.p.limits.YieldRetries && wait > 0 {
+				return u.awaitRetry(ctx, wait)
+			}
 			rec.Status = core.StepPending
 			u.put(ctx)
-			wait := max(u.backoff(len(rec.Attempts)), retryAfter(pending.err))
 			if err := u.t.e.d.Clock.Sleep(ctx, wait); err != nil {
 				return u.stopped(ctx, pending)
 			}
@@ -403,7 +432,7 @@ func (u *unit) attempts(ctx context.Context, inv core.Invocation, resume *core.R
 		if rec.StartedAt == nil {
 			rec.StartedAt = &started
 		}
-		rec.Status = core.StepRunning
+		rec.Status, rec.Reason = core.StepRunning, ""
 		u.put(ctx)
 		if n == 1 {
 			u.t.emitStep(ctx, *rec, n)
@@ -430,6 +459,11 @@ func (u *unit) attempts(ctx context.Context, inv core.Invocation, resume *core.R
 		at := core.Attempt{N: n, StartedAt: started, FinishedAt: finished, Outcome: res.Outcome, Effect: res.Effect, Cost: res.Cost}
 		rec.Cost = rec.Cost.Add(res.Cost)
 		rec.Raw, rec.Truncated, rec.Plan = res.Raw, res.Truncated, res.Plan
+		if err := u.t.hold(res.Raw, res.Output); err != nil {
+			rec.Attempts = append(rec.Attempts, at)
+			rec.Raw = nil
+			return u.fail(err)
+		}
 		switch res.Outcome {
 		case core.OutcomeOK:
 			rec.Attempts = append(rec.Attempts, at)
@@ -453,6 +487,27 @@ func (u *unit) attempts(ctx context.Context, inv core.Invocation, resume *core.R
 			}
 		}
 	}
+}
+
+// awaitRetry records when the next attempt is due and gives up the turn's
+// hold on the step.
+func (u *unit) awaitRetry(ctx context.Context, wait time.Duration) stepResult {
+	due := u.t.e.d.Clock.Now().Add(wait)
+	rec := &u.rec
+	rec.Status, rec.Reason, rec.RetryAt = core.StepWaiting, core.ReasonRetry, &due
+	u.put(ctx)
+	return stepResult{status: core.StepWaiting, reason: core.ReasonRetry, waits: []waitRef{{retry: due}}}
+}
+
+// guarded ends a step whose code panicked as failed, so one step never takes
+// the process with it.
+func (u *unit) guarded(run func() stepResult) (res stepResult) {
+	defer func() {
+		if p := recover(); p != nil {
+			res = u.fail(core.Errorf(core.CodeInternal, "step %s: %v", u.sp.step.ID, p))
+		}
+	}()
+	return run()
 }
 
 func lastFailure(rec *core.StepRun) *core.Failure {
@@ -561,7 +616,7 @@ func (u *unit) succeed(ctx context.Context, res core.Result) stepResult {
 		return u.fail(f.Err())
 	}
 	if u.index == nil {
-		if err := u.t.stage(ctx, u.sp, u.act, out); err != nil {
+		if err := u.t.stage(context.WithoutCancel(ctx), u.sp, u.act, out); err != nil {
 			return u.fail(err)
 		}
 	}
@@ -575,7 +630,7 @@ func (u *unit) check(ctx context.Context, out any) *core.Failure {
 	if u.sp.check == nil {
 		return nil
 	}
-	v, err := u.sp.check.Render(u.with(map[string]any{"result": out}))
+	v, err := u.sp.check.RenderContext(context.WithoutCancel(ctx), u.with(map[string]any{"result": out}))
 	if err != nil {
 		return core.FailureOf(celError(err))
 	}
@@ -616,9 +671,9 @@ func (t *turn) stage(ctx context.Context, sp *stepPlan, act cel.Activation, out 
 	}
 	a["result"] = out
 	for _, k := range sortedKeys(sp.state) {
-		v, err := sp.state[k].Render(a)
+		v, err := sp.state[k].RenderContext(ctx, a)
 		if err != nil {
-			return core.Errorf(core.CodeEvalError, "outputs.state.%s: %w", k, err)
+			return core.CELFailure(core.CodeEvalError, fmt.Errorf("outputs.state.%s: %w", k, err))
 		}
 		nv, err := core.NormalizeJSON(v)
 		if err != nil {

@@ -315,3 +315,29 @@ func TestConcurrentEmitsKeepOneOrder(t *testing.T) {
 		}
 	}
 }
+
+// The log of events of no run is kept under its size by dropping the oldest.
+func TestEngineLogIsBounded(t *testing.T) {
+	e := newEnv(t)
+	const most = 8 << 10
+	l := runlog.New(runlog.Options{
+		RunsDir:   func(t core.TenantID) string { return filepath.Join(e.dir, string(t), "runs") },
+		EngineMax: func(core.TenantID) int64 { return most },
+	})
+	for range 200 {
+		e.emit(t, l, "", core.TopicRunCreated)
+	}
+	e.emit(t, l, "", core.TopicRunStarted)
+	fi, err := os.Stat(filepath.Join(e.dir, "default", "runs", runlog.EngineFile))
+	if err != nil || fi.Size() > most {
+		t.Fatalf("size %d, %v", fi.Size(), err)
+	}
+	r, err := l.Open(bg, T, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := drain(t, r)
+	if len(evs) < 2 || evs[len(evs)-1].Topic != core.TopicRunStarted {
+		t.Fatalf("%d events", len(evs))
+	}
+}

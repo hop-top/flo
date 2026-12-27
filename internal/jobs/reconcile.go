@@ -16,6 +16,9 @@ type ReconcileDeps struct {
 	// Approvals, when set, lets Reconcile also find a parked run whose
 	// approval was settled without the resume being queued.
 	Approvals core.ApprovalStore
+	// Starter, when set, lets Reconcile free the slots of runs that ended
+	// without their group being released.
+	Starter core.Starter
 }
 
 // Reconcile is the startup pass: a run that should be advancing but has no
@@ -59,7 +62,12 @@ func reconcileTenant(ctx context.Context, d ReconcileDeps, t core.TenantID) ([]c
 	}
 	var fixed []core.RunID
 	var errs []error
+	released := map[string]bool{}
 	for _, r := range runs {
+		if d.Starter != nil && r.Status == core.RunQueued && !r.Admitted && !released[r.Group] {
+			released[r.Group] = true
+			errs = append(errs, d.Starter.Release(ctx, r))
+		}
 		if has[string(r.ID)] || !needsAdvance(ctx, d, r) {
 			continue
 		}

@@ -25,6 +25,8 @@ const token = "test-service-token-0123456789abcdef"
 // call is one request the fake platform received.
 type call struct {
 	Method, Path, Auth, Key, Body string
+	// URI is the path and query as they arrived, escapes and all.
+	URI string
 }
 
 // platform is the fake host platform the actions call.
@@ -35,15 +37,25 @@ type platform struct {
 	status int
 	// block, when not nil, holds every request until it is closed.
 	block chan struct{}
+	// of and held are status and block for one tenant's key alone.
+	of   map[string]int
+	held map[string]chan struct{}
 }
 
 func newPlatform(t *testing.T) *platform {
-	p := &platform{status: http.StatusOK}
+	p := &platform{status: http.StatusOK, of: map[string]int{}, held: map[string]chan struct{}{}}
 	p.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		p.mu.Lock()
-		p.calls = append(p.calls, call{r.Method, r.URL.Path, r.Header.Get("Authorization"), r.Header.Get("Idempotency-Key"), string(body)})
+		auth := r.Header.Get("Authorization")
+		p.calls = append(p.calls, call{r.Method, r.URL.Path, auth, r.Header.Get("Idempotency-Key"), string(body), r.RequestURI})
 		status, block := p.status, p.block
+		if s, ok := p.of[auth]; ok {
+			status = s
+		}
+		if b, ok := p.held[auth]; ok {
+			block = b
+		}
 		p.mu.Unlock()
 		if block != nil {
 			select {
@@ -66,6 +78,24 @@ func (p *platform) got() []call {
 	return append([]call(nil), p.calls...)
 }
 
+// tenant sets how the platform answers one tenant's key.
+func (p *platform) tenant(name string, status int, block chan struct{}) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.of["Bearer key-of-"+name], p.held["Bearer key-of-"+name] = status, block
+}
+
+// calledBy counts the calls made with one tenant's key.
+func (p *platform) calledBy(name string) int {
+	n := 0
+	for _, c := range p.got() {
+		if c.Auth == "Bearer key-of-"+name {
+			n++
+		}
+	}
+	return n
+}
+
 func (p *platform) set(status int, block chan struct{}) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -78,6 +108,8 @@ type rig struct {
 	srv  *httptest.Server
 	plat *platform
 	logs *lockedBuf
+	cfg  serve.Config
+	stop func()
 }
 
 type lockedBuf struct {
@@ -115,6 +147,16 @@ func newRig(t *testing.T, tune ...func(*serve.Config)) *rig {
 	for _, f := range tune {
 		f(&cfg)
 	}
+	r.cfg = cfg
+	r.start()
+	t.Cleanup(func() { r.stop() })
+	return r
+}
+
+// start opens the engine on the rig's data root and serves it.
+func (r *rig) start() {
+	t, cfg := r.t, r.cfg
+	t.Helper()
 	eng, err := serve.Open(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -127,16 +169,26 @@ func newRig(t *testing.T, tune ...func(*serve.Config)) *rig {
 	done := make(chan error, 1)
 	go func() { done <- eng.Serve(ctx) }()
 	r.eng, r.srv = eng, httptest.NewServer(s)
-	t.Cleanup(func() {
-		r.srv.Close()
-		cancel()
-		if err := <-done; err != nil {
-			t.Errorf("engine: %v", err)
-		}
-		_ = eng.Close(context.Background())
-	})
+	srv := r.srv
+	var once sync.Once
+	r.stop = func() {
+		once.Do(func() {
+			srv.Close()
+			cancel()
+			if err := <-done; err != nil {
+				t.Errorf("engine: %v", err)
+			}
+			_ = eng.Close(context.Background())
+		})
+	}
 	r.until("the engine to be ready", eng.Ready)
-	return r
+}
+
+// restart stops the engine and opens a new one on the same data root.
+func (r *rig) restart() {
+	r.t.Helper()
+	r.stop()
+	r.start()
 }
 
 func (r *rig) until(what string, ok func() bool) {

@@ -20,6 +20,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"hop.top/flo/internal/core"
@@ -34,6 +35,9 @@ const (
 	MaxBody = 1 << 20
 	// maxInFlight bounds the requests handled at once; more are refused.
 	maxInFlight = 64
+	// maxPerTenant bounds the requests of one tenant handled at once, so one
+	// tenant never holds every slot.
+	maxPerTenant = 16
 	// requestTimeout bounds the work of one request.
 	requestTimeout = 20 * time.Second
 	maxHeaderBytes = 16 << 10
@@ -46,6 +50,9 @@ type Server struct {
 	log   *slog.Logger
 	mux   *http.ServeMux
 	slots chan struct{}
+
+	mu   sync.Mutex
+	busy map[string]int // requests in flight by the tenant named in the path
 }
 
 // New returns the server. A token shorter than MinTokenLen is a usage error,
@@ -57,7 +64,7 @@ func New(eng *serve.Engine, token string, log *slog.Logger) (*Server, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	s := &Server{eng: eng, token: sha256.Sum256([]byte(token)), log: log, mux: http.NewServeMux(), slots: make(chan struct{}, maxInFlight)}
+	s := &Server{eng: eng, token: sha256.Sum256([]byte(token)), log: log, mux: http.NewServeMux(), slots: make(chan struct{}, maxInFlight), busy: map[string]int{}}
 	s.routes()
 	return s, nil
 }
@@ -94,6 +101,10 @@ func (s *Server) tenant(h func(context.Context, *http.Request, core.TenantID) (i
 		if err != nil {
 			return 0, nil, err //nolint:wrapcheck // *core.Error
 		}
+		// Before the gate, so a name that is no tenant leaves nothing behind.
+		if err := s.eng.ServiceTenant(t); err != nil {
+			return 0, nil, err //nolint:wrapcheck // *core.Error
+		}
 		ctx, release, err := s.eng.Use(ctx, t)
 		if err != nil {
 			return 0, nil, err //nolint:wrapcheck // *core.Error
@@ -109,6 +120,12 @@ func (s *Server) tenant(h func(context.Context, *http.Request, core.TenantID) (i
 func (s *Server) handle(pattern string, h handler) {
 	s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
+		leave, ok := s.enter(r.PathValue("tenant"))
+		if !ok {
+			write(w, http.StatusServiceUnavailable, problem("unavailable", "too many requests of this tenant at once", core.TransienceTransient))
+			return
+		}
+		defer leave()
 		ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
 		defer cancel()
 		r.Body = http.MaxBytesReader(w, r.Body, MaxBody)
@@ -120,6 +137,23 @@ func (s *Server) handle(pattern string, h handler) {
 		// The route and the tenant; never headers, bodies or queries.
 		s.log.Info("api", "route", pattern, "tenant", r.PathValue("tenant"), "status", status, "ms", time.Since(start).Milliseconds())
 	})
+}
+
+// enter counts one request of a tenant in; ok is false when it has too many.
+func (s *Server) enter(tenant string) (leave func(), ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.busy[tenant] >= maxPerTenant {
+		return nil, false
+	}
+	s.busy[tenant]++
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.busy[tenant]--; s.busy[tenant] == 0 {
+			delete(s.busy, tenant)
+		}
+	}, true
 }
 
 // ServeHTTP implements http.Handler.
@@ -257,7 +291,7 @@ func (s *Server) failure(err error) (int, errorBody) {
 		// The message may name files of the server.
 		s.log.Error("api: failed", "error", err)
 		return http.StatusInternalServerError, problem("internal", "internal error", core.TransienceUnknown)
-	case ce.Code == core.CodeFlowRestricted || ce.Code == core.CodeInvalidFlow:
+	case ce.Code == core.CodeFlowRestricted || ce.Code == core.CodeInvalidFlow || unprocessable(ce.Code):
 		return http.StatusUnprocessableEntity, body
 	case ce.Exit() == core.ExitUsage:
 		return http.StatusBadRequest, body
@@ -271,6 +305,16 @@ func (s *Server) failure(err error) (int, errorBody) {
 		return http.StatusServiceUnavailable, body
 	}
 	return http.StatusInternalServerError, body
+}
+
+// unprocessable are the codes of a request that is well formed and allowed
+// but that the flow cannot be run with.
+func unprocessable(c core.Code) bool {
+	switch c {
+	case core.CodeEvalError, core.CodeUnresolvedRef, core.CodeExpressionLimit, core.CodeRunLimit, core.CodeInputInvalid:
+		return true
+	}
+	return false
 }
 
 func write(w http.ResponseWriter, status int, body any) {

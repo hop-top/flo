@@ -27,6 +27,8 @@ type jobRec struct {
 	// rerun is set by an enqueue that arrived while the job was active: one
 	// more job is queued when it settles.
 	rerun bool
+	// rerunAt is when that job is due; zero is at once.
+	rerunAt time.Time
 }
 
 // NewJobs returns an empty queue.
@@ -55,7 +57,25 @@ func (q *Jobs) Enqueue(_ context.Context, spec core.JobSpec) (core.JobID, error)
 			if r.info.Type == spec.Type && r.info.Tenant == spec.Tenant && r.info.Key == spec.Key && !r.info.Status.Finished() {
 				// Active: what the caller wants may have been missed by this
 				// turn, so one rerun follows it. Pending duplicates collapse.
-				r.rerun = r.rerun || r.info.Status == core.JobActive
+				var at time.Time
+				if spec.At != nil {
+					at = *spec.At
+				}
+				switch {
+				case r.info.Status == core.JobActive:
+					if !r.rerun || at.IsZero() || (!r.rerunAt.IsZero() && at.Before(r.rerunAt)) {
+						r.rerunAt = at
+					}
+					r.rerun = true
+				case spec.Type == core.JobRunAdvance:
+					if at.IsZero() {
+						at = q.clock.Now()
+					}
+					if at.Before(r.info.ScheduledAt) {
+						r.info.ScheduledAt = at
+						q.notify()
+					}
+				}
 				return r.info.ID, nil
 			}
 		}
@@ -193,8 +213,8 @@ func (q *Jobs) finish(id core.JobID, handlerErr error) {
 		if r.info.ID != id {
 			continue
 		}
-		rerun := r.rerun
-		r.rerun = false
+		rerun, at := r.rerun, r.rerunAt
+		r.rerun, r.rerunAt = false, time.Time{}
 		switch {
 		case r.info.Status == core.JobCancelled:
 			rerun = false
@@ -209,7 +229,11 @@ func (q *Jobs) finish(id core.JobID, handlerErr error) {
 			r.info.Error = handlerErr.Error()
 		}
 		if rerun {
-			q.insert(core.JobSpec{Type: r.info.Type, Tenant: r.info.Tenant, Key: r.info.Key, MaxAttempts: r.maxAttempts}, r.info.Payload)
+			spec := core.JobSpec{Type: r.info.Type, Tenant: r.info.Tenant, Key: r.info.Key, MaxAttempts: r.maxAttempts}
+			if !at.IsZero() {
+				spec.At = &at
+			}
+			q.insert(spec, r.info.Payload)
 		}
 	}
 	q.notify()

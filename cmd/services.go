@@ -41,6 +41,7 @@ const (
 	// claim lives without a heartbeat, how long a stopping engine lets steps
 	// finish, how often open approvals are polled.
 	EnvEnginePollers       = "FLO_ENGINE_POLLERS"
+	EnvEngineTenantShare   = "FLO_ENGINE_TENANT_SHARE"
 	EnvEngineInterval      = "FLO_ENGINE_INTERVAL"
 	EnvEngineClaimTTL      = "FLO_ENGINE_CLAIM_TTL"
 	EnvEngineShutdownGrace = "FLO_ENGINE_SHUTDOWN_GRACE"
@@ -130,6 +131,14 @@ func engineConfig(root *kitcli.Root) (serve.Config, error) {
 		if cfg.Pollers, err = strconv.Atoi(n); err != nil || cfg.Pollers < 1 {
 			return serve.Config{}, core.Errorf(core.CodeUsage, "%s: %q is not a positive number", EnvEnginePollers, n)
 		}
+	}
+	if n := setting(root, EnvEngineTenantShare, "engine.tenant_share"); n != "" {
+		if cfg.TenantShare, err = strconv.Atoi(n); err != nil || cfg.TenantShare < 1 {
+			return serve.Config{}, core.Errorf(core.CodeUsage, "%s: %q is not a positive number", EnvEngineTenantShare, n)
+		}
+	}
+	if cfg.SecretsKeeper, err = secretsKeeper(); err != nil {
+		return serve.Config{}, err
 	}
 	for _, d := range []struct {
 		dst      *time.Duration

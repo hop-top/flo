@@ -25,6 +25,8 @@ type StarterDeps struct {
 	Groups Groups
 	Jobs   Jobs
 	RunLog RunLog
+	// Limits, when set, bounds the expressions a start evaluates.
+	Limits func(tenant TenantID) (RunLimits, error)
 }
 
 type starter struct {
@@ -63,7 +65,7 @@ func (s *starter) Start(ctx context.Context, req StartRequest) (StartResult, err
 		return StartResult{}, err
 	}
 	if req.Trigger.Kind == "" {
-		req.Trigger.Kind = specrun.TriggerManual
+		req.Trigger.Kind, req.AnyKind = specrun.TriggerManual, true
 	}
 	if req.IdemKey != "" {
 		// Starts with one key take turns: the second must find the first's
@@ -106,7 +108,7 @@ func (s *starter) Start(ctx context.Context, req StartRequest) (StartResult, err
 	if req.Trigger.At.IsZero() {
 		req.Trigger.At = now
 	}
-	group, err := s.group(f, set, req)
+	group, err := s.group(ctx, f, set, req)
 	if err != nil {
 		return StartResult{}, err
 	}
@@ -195,13 +197,23 @@ func (s *starter) version(ctx context.Context, req StartRequest) (FlowVersion, e
 	return s.Flows.GetVersion(ctx, req.Tenant, req.Flow, req.Version) //nolint:wrapcheck // port error passes through
 }
 
+// MaxGroupName is the longest rendered concurrency group.
+const MaxGroupName = 1024
+
 // group renders the concurrency group: the flow name by default, else the
 // template over the trigger and vars.
-func (s *starter) group(f *spec.Flow, set *specrun.Settings, req StartRequest) (string, error) {
+func (s *starter) group(ctx context.Context, f *spec.Flow, set *specrun.Settings, req StartRequest) (string, error) {
 	if set.Concurrency.Group == "" {
 		return req.Flow, nil
 	}
-	env, err := cel.EnvForFlow(f)
+	var limits RunLimits
+	if s.Limits != nil {
+		var err error
+		if limits, err = s.Limits(req.Tenant); err != nil {
+			return "", err
+		}
+	}
+	env, err := cel.EnvForFlow(f, cel.WithLimits(limits.Expr))
 	if err != nil {
 		return "", Wrap(CodeInternal, err)
 	}
@@ -213,11 +225,17 @@ func (s *starter) group(f *spec.Flow, set *specrun.Settings, req StartRequest) (
 	for k, v := range req.Trigger.Payload {
 		trig[k] = v
 	}
-	out, err := tmpl.Render(cel.BindVars(cel.Activation{"trigger": trig}, req.Vars))
+	out, err := tmpl.RenderContext(ctx, cel.BindVars(cel.Activation{"trigger": trig}, req.Vars))
 	if err != nil {
-		return "", Wrap(CodeEvalError, err)
+		if ctx.Err() != nil {
+			return "", ctx.Err() //nolint:wrapcheck // the caller's own cancellation
+		}
+		return "", CELFailure(CodeEvalError, fmt.Errorf("concurrency.group: %w", err))
 	}
 	g := fmt.Sprint(out)
+	if len(g) > MaxGroupName {
+		return "", Errorf(CodeExpressionLimit, "concurrency.group: longer than %d bytes", MaxGroupName)
+	}
 	if g == "" {
 		return req.Flow, nil
 	}
@@ -258,33 +276,51 @@ func CheckRepeat(req StartRequest, run Run) error {
 		WithDetail("run", string(run.ID)).WithSuggestion("use a new idempotency key for new inputs")
 }
 
-// sameInputs compares what the caller gave: vars and the trigger's kind,
-// event id and payload. The version is not an input (a repeat after the flow
-// changed is still a repeat), nor is the time.
+// sameInputs compares what the caller gave with what the run was made of:
+// the named vars, the trigger's kind, event id and payload. What was left out
+// is not compared, so a repeat of the key alone finds its run. The version is
+// not an input (a repeat after the flow changed is still a repeat), nor is the
+// time.
 func sameInputs(req StartRequest, run Run) (bool, error) {
-	digest := func(vars map[string]any, t TriggerInfo) ([]byte, error) {
-		in := map[string]any{"kind": string(t.Kind), "event_id": t.EventID}
-		if len(vars) > 0 {
-			in["vars"] = vars
+	same := func(given, had any) (bool, error) {
+		var out [2][]byte
+		for i, v := range []any{given, had} {
+			n, err := NormalizeJSON(v)
+			if err != nil {
+				return false, Wrap(CodeInputInvalid, err)
+			}
+			if out[i], err = json.Marshal(n); err != nil {
+				return false, Wrap(CodeInputInvalid, err)
+			}
 		}
-		if len(t.Payload) > 0 {
-			in["payload"] = t.Payload
+		return bytes.Equal(out[0], out[1]), nil
+	}
+	if !req.AnyKind && req.Trigger.Kind != run.Trigger.Kind {
+		return false, nil
+	}
+	if req.Trigger.EventID != "" && req.Trigger.EventID != run.Trigger.EventID {
+		return false, nil
+	}
+	if req.Trigger.Payload != nil {
+		if len(req.Trigger.Payload) != len(run.Trigger.Payload) {
+			return false, nil
 		}
-		v, err := NormalizeJSON(in)
-		if err != nil {
-			return nil, Wrap(CodeInputInvalid, err)
+		if len(req.Trigger.Payload) > 0 {
+			if ok, err := same(req.Trigger.Payload, run.Trigger.Payload); err != nil || !ok {
+				return ok, err
+			}
 		}
-		return json.Marshal(v)
 	}
-	a, err := digest(req.Vars, req.Trigger)
-	if err != nil {
-		return false, err
+	for k, v := range req.Vars {
+		had, ok := run.Vars[k]
+		if !ok {
+			return false, nil
+		}
+		if eq, err := same(v, had); err != nil || !eq {
+			return eq, err
+		}
 	}
-	b, err := digest(run.Vars, run.Trigger)
-	if err != nil {
-		return false, err
-	}
-	return bytes.Equal(a, b), nil
+	return true, nil
 }
 
 // keyLocks is a lock per key, dropped when nobody holds or waits for it.

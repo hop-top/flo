@@ -3,10 +3,13 @@ package serve
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"sync"
 
 	"hop.top/flo/internal/access/restrict"
 	"hop.top/flo/internal/core"
@@ -25,6 +28,9 @@ type Flows struct {
 	localHosts *node.LocalHosts
 	// policy is the restriction of a tenant (Engine.Policy).
 	policy func(core.TenantID) (restrict.Policy, bool, error)
+	// puts keeps the count of a service tenant's flows and versions and the
+	// storing of one together.
+	puts sync.Mutex
 }
 
 // NewFlows returns the flow operations over the engine's services.
@@ -170,7 +176,63 @@ func (f *Flows) Check(ctx context.Context, tenant core.TenantID, src Source) (Ch
 	if err := f.restrict(tenant, fl, loc, flows, &out.Report); err != nil {
 		return Checked{}, err
 	}
+	if err := f.constants(ctx, tenant, fl, &out.Report); err != nil {
+		return Checked{}, err
+	}
 	return out, nil
+}
+
+// constants refuses an expression that passes the tenant's limits on its
+// own, before the flow is stored or run.
+func (f *Flows) constants(ctx context.Context, tenant core.TenantID, fl *spec.Flow, r *Report) error {
+	var limits cel.Limits
+	if f.policy != nil {
+		p, ok, err := f.policy(tenant)
+		if err != nil {
+			return err
+		}
+		if ok {
+			limits = p.Limits().Expr
+		}
+	}
+	group, _ := fl.Concurrency["group"].(string)
+	err := cel.CheckConstants(ctx, fl, group, cel.WithLimits(limits))
+	var found cel.Errors
+	if err == nil || !errors.As(err, &found) {
+		return err //nolint:wrapcheck // the environment's own error
+	}
+	for _, e := range found {
+		r.Issues = append(r.Issues, Issue{
+			Code: e.Code, Severity: string(flowcheck.SeverityError), Step: e.Step, Field: e.Field, Message: e.Msg,
+		})
+		r.Errors++
+		r.Valid = false
+	}
+	return nil
+}
+
+// room refuses (too_many) a new flow or version a service tenant has no room
+// for.
+func (f *Flows) room(ctx context.Context, tenant core.TenantID, name, hash string) error {
+	vs, err := f.svc.Flows.ListVersions(ctx, tenant, name)
+	switch {
+	case core.IsCode(err, core.CodeFlowNotFound) || (err == nil && len(vs) == 0):
+		all, lerr := f.svc.Flows.ListFlows(ctx, tenant)
+		if lerr != nil {
+			return lerr //nolint:wrapcheck // port error passes through
+		}
+		if len(all) >= restrict.MaxFlows {
+			return core.Errorf(core.CodeTooMany, "a tenant holds at most %d flows", restrict.MaxFlows)
+		}
+		return nil
+	case err != nil:
+		return err //nolint:wrapcheck // port error passes through
+	case slices.ContainsFunc(vs, func(v core.FlowVersion) bool { return v.Hash == hash }):
+		return nil
+	case len(vs) >= restrict.MaxVersions:
+		return core.Errorf(core.CodeTooMany, "flow %s holds %d versions, the most it may", name, restrict.MaxVersions)
+	}
+	return nil
 }
 
 // refuseDocument reports a flow of a restricted tenant that must not even be
@@ -219,7 +281,7 @@ func (f *Flows) restrict(tenant core.TenantID, fl *spec.Flow, loc flowcheck.Node
 	steps, err := spec.Expand(fl, flows)
 	if err != nil {
 		steps = fl.Steps
-		vs = []restrict.Violation{{Message: "the flow does not expand: " + err.Error()}}
+		vs = []restrict.Violation{{Message: "the flow does not expand: " + err.Error(), Invalid: true}}
 	}
 	vs = append(vs, p.Flow(fl, steps, func(ref string) (*node.Spec, string, string, error) {
 		e, err := loc.Locate(ref)
@@ -228,9 +290,28 @@ func (f *Flows) restrict(tenant core.TenantID, fl *spec.Flow, loc flowcheck.Node
 		}
 		return e.Spec, string(e.Source.Layer), e.Source.Pack, nil
 	})...)
-	if len(vs) > 0 {
-		r.Issues = append(restrictedIssues(vs), r.Issues...)
-		r.Errors += len(vs)
+	// What could not be read is the document's fault, not a rule of the
+	// tenant's: the other findings say it. Kept, as invalid_flow, when none do.
+	var refused, unread []restrict.Violation
+	for _, v := range vs {
+		if v.Invalid {
+			unread = append(unread, v)
+		} else {
+			refused = append(refused, v)
+		}
+	}
+	if len(unread) > 0 && r.Errors == 0 {
+		issues := restrictedIssues(unread)
+		for i := range issues {
+			issues[i].Code = string(core.CodeInvalidFlow)
+		}
+		r.Issues = append(r.Issues, issues...)
+		r.Errors += len(issues)
+		r.Valid = false
+	}
+	if len(refused) > 0 {
+		r.Issues = append(restrictedIssues(refused), r.Issues...)
+		r.Errors += len(refused)
 		r.Valid = false
 	}
 	return nil
@@ -328,6 +409,19 @@ func (f *Flows) Apply(ctx context.Context, tenant core.TenantID, caller string, 
 	}
 	if err := f.svc.Grants.CheckFlow(ctx, core.GrantCheck{Tenant: tenant, Caller: caller, RunAs: ck.Flow.RunAs, Capabilities: ck.Capabilities}); err != nil {
 		return ApplyResult{Report: ck.Report}, err //nolint:wrapcheck // *core.Error
+	}
+	if f.policy != nil {
+		_, service, err := f.policy(tenant)
+		if err != nil {
+			return ApplyResult{}, err
+		}
+		if service {
+			f.puts.Lock()
+			defer f.puts.Unlock()
+			if err := f.room(ctx, tenant, ck.Flow.Name, ck.Flow.Hash); err != nil {
+				return ApplyResult{}, err
+			}
+		}
 	}
 	v, created, err := f.svc.Flows.PutVersion(ctx, core.NewFlowVersion{
 		Tenant: tenant, Name: ck.Flow.Name, Version: ck.Flow.Version, Hash: ck.Flow.Hash,

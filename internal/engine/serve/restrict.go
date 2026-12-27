@@ -57,6 +57,16 @@ func (e *Engine) admitDocument(tenant core.TenantID, f *spec.Flow) error {
 	return violation(p.Document(f))
 }
 
+// Limits are the run limits of a tenant: none of its own but for a service
+// tenant.
+func (e *Engine) Limits(tenant core.TenantID) (core.RunLimits, error) {
+	p, ok, err := e.Policy(tenant)
+	if err != nil || !ok {
+		return core.RunLimits{}, err
+	}
+	return p.Limits(), nil
+}
+
 // scopeConfig leaves a restricted tenant its platform pack's configuration
 // only: what else the operator set is not for its flows to read or send.
 func (e *Engine) scopeConfig(tenant core.TenantID, config map[string]any) (map[string]any, error) {

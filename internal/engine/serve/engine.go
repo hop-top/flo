@@ -16,6 +16,7 @@ import (
 
 	"hop.top/flo/internal/access/admission"
 	"hop.top/flo/internal/access/grants"
+	"hop.top/flo/internal/access/restrict"
 	"hop.top/flo/internal/approvals"
 	"hop.top/flo/internal/bos"
 	"hop.top/flo/internal/brief"
@@ -112,10 +113,16 @@ func (e *Engine) open(ctx context.Context) error {
 		return err //nolint:wrapcheck // *core.Error
 	}
 	e.Queue = q
-	e.RunLog = runlog.New(runlog.Options{RunsDir: reg.RunsDir})
+	e.RunLog = runlog.New(runlog.Options{RunsDir: reg.RunsDir, EngineMax: func(t core.TenantID) int64 {
+		if _, service, err := reg.Service(t); err != nil || !service {
+			return 0
+		}
+		return restrict.MaxEngineLog
+	}})
 	e.Worker = jobs.NewWorker(q, jobs.WorkerOptions{
 		Pollers: cfg.Pollers, Interval: cfg.Interval, StaleInterval: cfg.StaleInterval,
 		ShutdownGrace: cfg.ShutdownGrace, Retention: cfg.JobsRetention, Logger: cfg.Logger,
+		TenantShare: e.tenantShare(),
 	})
 	if err := e.wire(); err != nil {
 		return err
@@ -138,7 +145,7 @@ func (e *Engine) wire() error {
 	if cfg.Secrets != nil {
 		secrets = cfg.Secrets
 	}
-	e.serviceSecrets = secretfile.New(e.secretsDir(), nil)
+	e.serviceSecrets = secretfile.New(e.secretsDir(), cfg.SecretsKeeper)
 	secrets = tenantSecrets{reg: st.Registry(), service: e.serviceSecrets, other: secrets}
 	commands := command.NewRunner(exec)
 	// Every secret a node resolves goes through secretLog, the model keys of
@@ -220,6 +227,7 @@ func (e *Engine) wire() error {
 	dispatcher := humanDispatcher{dispatch.New(e.dispDeps)}
 	starter := core.NewStarter(core.StarterDeps{
 		Clock: cfg.Clock, IDs: ids, Flows: st.Flows, Runs: st.Runs, Groups: st.Groups, Jobs: e.Queue, RunLog: e.RunLog,
+		Limits: e.Limits,
 	})
 	e.Scheduler = triggers.New(triggers.Deps{
 		Clock: cfg.Clock, IDs: ids, Tenants: st.Tenants, Flows: st.Flows, Triggers: st.Triggers, Jobs: e.Queue,
@@ -253,7 +261,7 @@ func (e *Engine) wire() error {
 		Commands: commands, Checker: recordingChecker{e: e, inner: eva.New(httpc)}, Secrets: e.secretLog,
 		Grants: e.Grants, ApprovalSvc: e.Approvals, Admission: adm, Gate: activation, Tasks: tasks, Trust: trust,
 	}
-	e.Executor = run.New(e.Services, run.Config{MaxParallel: cfg.MaxParallel, Config: cfg.ExprConfig, Admit: e.admitDocument, Scope: e.scopeConfig, Check: e.checkPlan})
+	e.Executor = run.New(e.Services, run.Config{MaxParallel: cfg.MaxParallel, Config: cfg.ExprConfig, Admit: e.admitDocument, Scope: e.scopeConfig, Check: e.checkPlan, Limits: e.Limits})
 	worker := gatedWorker{JobWorker: e.Worker, e: e}
 	worker.Handle(core.JobRunAdvance, e.advance)
 	e.Scheduler.Register(worker)

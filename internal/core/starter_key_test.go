@@ -27,12 +27,25 @@ func TestStrictKeyRefusesOtherInputs(t *testing.T) {
 		"vars":     func(r *core.StartRequest) { r.Vars = map[string]any{"n": 2} },
 		"kind":     func(r *core.StartRequest) { r.Trigger.Kind = specrun.TriggerEvent },
 		"event id": func(r *core.StartRequest) { r.Trigger.EventID = "e9" },
-		"no vars":  func(r *core.StartRequest) { r.Vars = nil },
 	} {
 		r := keyed(map[string]any{"lead": "a"})
 		change(&r)
 		if res, err := f.Starter.Start(ctx, r); !core.IsCode(err, core.CodeKeyReused) {
 			t.Errorf("%s: res = %+v, err = %v; want idempotency_key_reused", name, res, err)
+		}
+	}
+	// what is left out is not compared
+	for name, change := range map[string]func(*core.StartRequest){
+		"no vars":    func(r *core.StartRequest) { r.Vars = nil },
+		"no payload": func(r *core.StartRequest) { r.Trigger.Payload = nil },
+		"no kind":    func(r *core.StartRequest) { r.Trigger.Kind = "" },
+		"nothing":    func(r *core.StartRequest) { r.Vars, r.Trigger = nil, core.TriggerInfo{} },
+	} {
+		r := keyed(map[string]any{"lead": "a"})
+		change(&r)
+		res, err := f.Starter.Start(ctx, r)
+		if err != nil || res.Created || res.Run.ID != first.Run.ID {
+			t.Errorf("%s = %+v, %v", name, res, err)
 		}
 	}
 	again, err := f.Starter.Start(ctx, keyed(map[string]any{"lead": "a"}))
