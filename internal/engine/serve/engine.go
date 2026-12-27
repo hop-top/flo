@@ -81,6 +81,8 @@ type Engine struct {
 	provision      sync.Mutex
 	purge          sync.Mutex // one purge at a time: each reads what the last left
 	ready          atomic.Bool
+	// hold, set by tests only, is called between the awaits of a purge.
+	hold func(point string, t core.TenantID)
 }
 
 // Open assembles the engine over the data root. It creates the root, the
@@ -227,7 +229,7 @@ func (e *Engine) wire() error {
 	dispatcher := humanDispatcher{dispatch.New(e.dispDeps)}
 	starter := core.NewStarter(core.StarterDeps{
 		Clock: cfg.Clock, IDs: ids, Flows: st.Flows, Runs: st.Runs, Groups: st.Groups, Jobs: e.Queue, RunLog: e.RunLog,
-		Limits: e.Limits,
+		Limits: e.Limits, Admit: e.admitDocument,
 	})
 	e.Scheduler = triggers.New(triggers.Deps{
 		Clock: cfg.Clock, IDs: ids, Tenants: st.Tenants, Flows: st.Flows, Triggers: st.Triggers, Jobs: e.Queue,
@@ -272,6 +274,7 @@ func (e *Engine) wire() error {
 	e.Flows = NewFlows(e.Services, e.Nodes)
 	e.Flows.localHosts = localHosts
 	e.Flows.policy = e.Policy
+	e.Flows.store = st
 	gate.flows, validated.flows = e.Flows, e.Flows
 	return nil
 }

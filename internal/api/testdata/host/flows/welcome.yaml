@@ -1,0 +1,9 @@
+# Ready-made flow: welcome a person once their address is confirmed. Started by
+# whatever reads the host's events, with { subject } as payload.
+flow: welcome
+version: 1.0.0
+concurrency: { max: 4 }
+steps:
+  - id: welcome
+    uses: host/welcome.send@1
+    with: { subject: "{{ trigger.subject }}" }

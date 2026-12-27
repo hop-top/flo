@@ -51,56 +51,37 @@ func (r *rig) healthy(key string, within time.Duration) {
 	}
 }
 
-func grown(n int) string {
-	return `"aaaaaaaaaa"` + strings.Repeat(`.replace("a", "aaaaaaaaaa")`, n)
-}
-
-// An expression over the limit is refused at apply, at start or by the run,
-// with its own code, and the process serves on.
+// Allowed expressions are bounded too: by the size of what one rendering
+// builds and by what it costs, each with its own code, and the process serves
+// on.
 func TestExpressionLimits(t *testing.T) {
 	r := newRig(t)
 	r.install("other", flowOf(notifyStep))
 	r.want(201, "PUT", "/v1/tenants/acme", nil)
 	r.want(204, "PUT", "/v1/tenants/acme/secrets/brand_key", map[string]any{"value": "key-of-acme"})
 
-	constant := flowOf("steps:\n  - id: a\n    uses: platform/notify@1\n    with: { lead: '{{ " + grown(9) + " }}' }\n")
-	if x := r.want(422, "POST", "/v1/tenants/acme/flows", map[string]any{"document": constant}); x.code() != "expression_limit" {
-		t.Fatalf("apply = %s", x.Raw)
-	}
-
-	// 10 MB: within what the CLI allows, over what a service tenant may
-	mine := flowOf("steps:\n  - id: a\n    uses: platform/notify@1\n    when: 'size(" + grown(6) + ") > 0'\n    with: { lead: l1 }\n")
-	if x := r.want(422, "POST", "/v1/tenants/acme/flows", map[string]any{"document": mine}); x.code() != "expression_limit" {
-		t.Fatalf("apply over the service limit = %s", x.Raw)
-	}
-
-	// read from the trigger, it can only be told when it runs
-	times := func(n int) string { return `trigger.lead` + strings.Repeat(`.replace("a", "aaaaaaaaaa")`, n) }
-	grow := times(9)
+	// 900 KiB read, so five of them are over the 4 MiB of one rendering.
+	big := map[string]any{"lead": "l1", "big": strings.Repeat("a", 900<<10)}
+	five := strings.Repeat("{{ trigger.big }}", 5)
 	at := map[string]string{
-		"when":    "    when: 'size(" + times(6) + ") > 0'\n    with: { lead: l1 }\n",
-		"with":    "    with: { lead: '{{ " + grow + " }}' }\n",
-		"items":   "    for_each: '{{ lists.range(size(" + grow + ")) }}'\n    with: { lead: l1 }\n",
-		"cpu":     "    when: 'lists.range(20000).all(i, lists.range(20000).all(j, i + j >= size(trigger.lead) - 10000000))'\n    with: { lead: l1 }\n",
-		"many":    "    with: { lead: '{{ lists.range(10000).map(i, " + times(3) + ").join(\"\") }}' }\n",
-		"returns": "    with: { lead: l1 }\nreturns:\n  big: '{{ " + grow + " }}'\n",
+		"with":  "    with: { lead: '" + five + "' }\n",
+		"items": "    for_each: '{{ trigger.leads }}'\n    with: { lead: '" + five + "' }\n",
+		"cost": "    when: '" + strings.TrimSuffix(strings.Repeat(`trigger.big < trigger.big || `, 8), " || ") + "'\n" +
+			"    with: { lead: l1 }\n",
+		"returns": "    with: { lead: l1 }\nreturns:\n  big: '" + five + "'\n",
 	}
+	big["leads"] = []any{"l1"}
 	for name, step := range at {
 		t.Run(name, func(t *testing.T) {
-			doc := strings.Replace(flowOf("steps:\n  - id: a\n    uses: platform/notify@1\n"+step), "version: 1.0.0", "version: "+name, 1)
-			applied := r.want(201, "POST", "/v1/tenants/acme/flows", map[string]any{"document": doc})
-			r.want(200, "POST", "/v1/tenants/acme/flows/f/activate", map[string]any{"version": applied.str("version", "hash")})
-			x := r.finish("acme", r.begin("acme", name, strings.Repeat("a", 10)))
+			r.use("acme", strings.Replace(flowOf("steps:\n  - id: a\n    uses: platform/notify@1\n"+step), "version: 1.0.0", "version: "+name, 1))
+			x := r.finish("acme", r.beginWith("acme", name, big))
 			if x.str("status") != "failed" || x.str("failure", "code") != "expression_limit" {
-				t.Fatalf("run = %s", x.Raw)
+				t.Fatalf("run = %s %s", x.str("status"), x.str("failure", "message"))
 			}
 		})
 	}
-
-	group := flowOf("concurrency: { group: '{{ " + grow + " }}' }\n" + notifyStep)
-	applied := r.want(201, "POST", "/v1/tenants/acme/flows", map[string]any{"document": strings.Replace(group, "1.0.0", "group", 1)})
-	r.want(200, "POST", "/v1/tenants/acme/flows/f/activate", map[string]any{"version": applied.str("version", "hash")})
-	x := r.want(422, "POST", "/v1/tenants/acme/flows/f/runs", start("g", strings.Repeat("a", 10)))
+	r.use("acme", strings.Replace(flowOf("concurrency: { group: '{{ trigger.big }}' }\n"+notifyStep), "1.0.0", "group", 1))
+	x := r.want(422, "POST", "/v1/tenants/acme/flows/f/runs", payload("g", big))
 	if x.code() != "expression_limit" {
 		t.Fatalf("start = %s", x.Raw)
 	}
@@ -188,22 +169,28 @@ func TestRetryAndTimeoutBounds(t *testing.T) {
 	}
 }
 
-func items(n int) string {
-	return fmt.Sprintf("    for_each: '{{ lists.range(%d) }}'\n    with: { lead: l1 }\n", n)
+// numbers is a list of n numbers, as a trigger gives it.
+func numbers(n int) []any {
+	out := make([]any, n)
+	for i := range out {
+		out[i] = i
+	}
+	return out
 }
 
 // for_each counts towards the run's step limit, and has a limit of its own.
 func TestForEachIsBounded(t *testing.T) {
 	r := newRig(t)
-	step := func(id string, n int) string {
-		return "  - id: " + id + "\n    uses: platform/notify@1\n" + items(n)
+	step := func(id string) string {
+		return "  - id: " + id + "\n    uses: platform/notify@1\n    for_each: '{{ trigger.items }}'\n    with: { lead: l1 }\n"
 	}
 	for name, c := range map[string]struct {
 		steps string
+		items int
 		calls int
 	}{
-		"too many items":   {step("a", 101), 0},
-		"too many records": {step("a", 100) + step("b", 100), 100},
+		"too many items":   {step("a"), 101, 0},
+		"too many records": {step("a") + step("b"), 100, 100},
 	} {
 		t.Run(name, func(t *testing.T) {
 			tenant := strings.ReplaceAll(name, " ", "-")
@@ -212,7 +199,7 @@ func TestForEachIsBounded(t *testing.T) {
 				doc = strings.Replace(doc, "  - id: b\n", "  - id: b\n    depends_on: [a]\n", 1)
 			}
 			r.install(tenant, flowOf(doc))
-			x := r.finish(tenant, r.begin(tenant, "k", "l1"))
+			x := r.finish(tenant, r.beginWith(tenant, "k", map[string]any{"items": numbers(c.items)}))
 			if x.str("status") != "failed" || x.str("failure", "code") != "run_limit" {
 				t.Fatalf("run = %s %s", x.str("status"), x.str("failure", "message"))
 			}
@@ -226,9 +213,9 @@ func TestForEachIsBounded(t *testing.T) {
 // What a run holds of inputs and outputs is bounded.
 func TestRunDataIsBounded(t *testing.T) {
 	r := newRig(t)
-	r.install("acme", flowOf("steps:\n  - id: a\n    uses: platform/notify@1\n    for_each: '{{ lists.range(40) }}'\n    with: { lead: '{{ trigger.lead }}' }\n"))
+	r.install("acme", flowOf("steps:\n  - id: a\n    uses: platform/notify@1\n    for_each: '{{ trigger.items }}'\n    with: { lead: '{{ trigger.lead }}' }\n"))
 	// 40 elements of 900 KiB: over 32 MiB
-	x := r.finish("acme", r.begin("acme", "k", strings.Repeat("a", 900<<10)))
+	x := r.finish("acme", r.beginWith("acme", "k", map[string]any{"lead": strings.Repeat("a", 900<<10), "items": numbers(40)}))
 	if x.str("failure", "code") != "run_limit" {
 		t.Fatalf("run = %s %s", x.str("status"), x.str("failure", "message"))
 	}
@@ -244,13 +231,20 @@ func TestFlowsAndVersionsAreBounded(t *testing.T) {
 		doc := fmt.Sprintf("flow: %s\nversion: %d.0.0\n%s", name, version, notifyStep)
 		return r.want(status, "POST", "/v1/tenants/acme/flows", map[string]any{"document": doc})
 	}
-	for i := range restrict.MaxVersions {
+	// with no run on record, the oldest version makes room
+	for i := range restrict.MaxVersions + 1 {
 		apply("f", i, 201)
 	}
-	if x := apply("f", restrict.MaxVersions, 409); x.code() != "too_many" {
+	apply("f", restrict.MaxVersions, 200) // one it holds is still answered
+	// versions with runs are kept: then the flow is full
+	r.want(204, "PUT", "/v1/tenants/acme/secrets/brand_key", map[string]any{"value": "key-of-acme"})
+	for i := range restrict.MaxVersions {
+		r.want(200, "POST", "/v1/tenants/acme/flows/f/activate", map[string]any{"version": fmt.Sprintf("%d.0.0", i+1)})
+		r.finish("acme", r.begin("acme", fmt.Sprint(i), "l1"))
+	}
+	if x := apply("f", 1000, 409); x.code() != "too_many" {
 		t.Fatalf("version over the limit = %s", x.Raw)
 	}
-	apply("f", 0, 200) // one it holds is still answered
 	for i := range restrict.MaxFlows - 1 {
 		apply(fmt.Sprintf("g%03d", i), 1, 201)
 	}
@@ -293,7 +287,7 @@ func TestValuesCannotChangeTheEndpoint(t *testing.T) {
 		{"a?all=1", "/leads/a%3Fall%3D1"},
 		{"a#x", "/leads/a%23x"},
 		{"a;x", "/leads/a%3Bx"},
-		{"%2e%2e", "/leads/%252e%252e"},
+		{"%25", "/leads/%2525"},
 		{"a b", "/leads/a%20b"},
 		{"l1", "/leads/l1"},
 		// refused: what a server or proxy could read as another path

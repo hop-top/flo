@@ -1,0 +1,12 @@
+# A host platform's actions, installed in the flow engine as
+# <data root>/packs/host/. A service flow may use these and nothing else,
+# and they reach the address configured here and no other.
+pack: host
+version: 0.1.0
+description: Actions of the platform for ready-made flows.
+requires: { flo: ">=0.1" }
+config:
+  host: { url: { type: string, required: true, description: "The host platform, on the private network." } }
+nodes:
+  - nodes/welcome.yaml
+  - nodes/team-notice.yaml

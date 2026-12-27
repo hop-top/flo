@@ -118,13 +118,21 @@ func (t *turn) load(ctx context.Context) error {
 	if err != nil {
 		return err //nolint:wrapcheck // port error passes through
 	}
+	staged, err := t.e.d.State.Staged(ctx, t.run.Tenant, t.run.ID)
+	if err != nil {
+		return err //nolint:wrapcheck // port error passes through
+	}
 	var bytes, elements int
+	if len(staged) > 0 {
+		bytes += t.sizeOf(staged)
+	}
+	if len(t.state) > 0 {
+		bytes += t.sizeOf(t.state)
+	}
 	for _, s := range steps {
-		bytes += t.sizeOf(s.Inputs) + t.sizeOf(s.Raw)
-		if s.Element != nil || !t.isForEach(s.StepID) {
-			bytes += t.sizeOf(s.Output)
-		}
+		bytes += t.sizeOf(s.Inputs) + t.sizeOf(s.Raw) + t.sizeOf(s.Output)
 		if s.Element != nil {
+			bytes += t.sizeOf(s.Element.Item)
 			elements++
 			if t.elems[s.StepID] == nil {
 				t.elems[s.StepID] = map[int]core.StepRun{}
@@ -162,22 +170,15 @@ func (t *turn) sizeOf(v any) int {
 	return cel.ValueSize(v, t.p.limits.MaxRunBytes)
 }
 
-func (t *turn) isForEach(id string) bool {
-	if t.p == nil {
-		return false
-	}
-	sp := t.p.byID[id]
-	return sp != nil && sp.forEach != nil
-}
-
-// hold counts values the run is about to record against its data limit.
+// hold counts values the run is about to record against its data limit: one
+// budget for everything it keeps.
 func (t *turn) hold(vs ...any) error {
 	n := 0
 	for _, v := range vs {
 		n += t.sizeOf(v)
 	}
 	if n > 0 && t.bytes.Add(int64(n)) > int64(t.p.limits.MaxRunBytes) {
-		return core.Errorf(core.CodeRunLimit, "the run's inputs and outputs are larger than %d bytes", t.p.limits.MaxRunBytes)
+		return core.Errorf(core.CodeRunLimit, "the run's step data, returns and state are larger than %d bytes", t.p.limits.MaxRunBytes)
 	}
 	return nil
 }
@@ -511,6 +512,9 @@ func (t *turn) apply(ctx context.Context, d stepDone) {
 	}
 	t.status[d.id], t.reason[d.id], t.failure[d.id] = r.status, r.reason, r.failure
 	delete(t.waits, d.id)
+	if r.status.Terminal() {
+		t.settleElements(ctx, d.id, r.reason)
+	}
 	switch r.status {
 	case core.StepSucceeded:
 		t.results[d.id] = r.output
@@ -535,6 +539,31 @@ func (t *turn) settle(ctx context.Context, sp *stepPlan, st core.StepStatus, why
 	t.emitStep(ctx, rec, 0)
 	t.status[id], t.reason[id], t.failure[id] = st, why, f
 	delete(t.waits, id)
+}
+
+// settleElements ends every element record a step that is over left open: one
+// waiting for a retry, or for a turn that will not come.
+func (t *turn) settleElements(ctx context.Context, id string, why core.StepReason) {
+	if t.p == nil || t.p.byID[id] == nil || t.p.byID[id].forEach == nil {
+		return
+	}
+	if why == "" {
+		why = core.ReasonRunFailed
+	}
+	ctx = context.WithoutCancel(ctx)
+	recs, err := t.e.d.Runs.ListSteps(ctx, t.run.Tenant, t.run.ID)
+	if err != nil {
+		return
+	}
+	for _, el := range recs {
+		if el.StepID != id || el.Element == nil || el.Status.Terminal() {
+			continue
+		}
+		now := t.e.d.Clock.Now()
+		el.Status, el.Reason, el.RetryAt, el.FinishedAt = core.StepCancelled, why, nil, &now
+		_ = t.e.d.Runs.PutStep(ctx, t.run.Tenant, el)
+		t.emitStep(ctx, el, len(el.Attempts))
+	}
 }
 
 func (t *turn) newRec(sp *stepPlan, el *core.Element) core.StepRun {
@@ -662,14 +691,7 @@ func (t *turn) cancelOpen(ctx context.Context, why core.StepReason) {
 			waiting = waiting || st == core.StepWaiting
 			t.settle(ctx, sp, core.StepCancelled, why, nil)
 		}
-		// Elements waiting for a retry never make it.
-		for _, el := range t.elems[sp.step.ID] {
-			if el.Status == core.StepWaiting && el.Reason == core.ReasonRetry {
-				now := t.e.d.Clock.Now()
-				el.Status, el.Reason, el.RetryAt, el.FinishedAt = core.StepCancelled, why, nil, &now
-				_ = t.e.d.Runs.PutStep(ctx, t.run.Tenant, el)
-			}
-		}
+		t.settleElements(ctx, sp.step.ID, why)
 	}
 	if waiting {
 		_ = t.e.d.ApprovalSvc.CancelRun(ctx, t.run.Tenant, t.run.ID)
@@ -747,6 +769,10 @@ func (t *turn) returns(ctx context.Context) (any, error) {
 		if err != nil {
 			return nil, core.CELFailure(core.CodeEvalError, fmt.Errorf("returns.%s: %w", k, err))
 		}
+		// Before the next is rendered.
+		if err := t.hold(v); err != nil {
+			return nil, err
+		}
 		out[k] = v
 	}
 	return core.NormalizeJSON(out)
@@ -756,9 +782,16 @@ func (t *turn) returns(ctx context.Context) (any, error) {
 func (t *turn) finish(status core.RunStatus, f *core.Failure, result any) error {
 	ctx := context.WithoutCancel(t.stopCtx)
 	t.meter.Pause()
-	run, err := t.e.d.State.FinishRun(ctx, t.run.Tenant, t.run.ID, core.RunFinish{
+	fin := core.RunFinish{
 		Status: status, Failure: f, Result: result, Usage: t.meter.Usage(), At: t.e.d.Clock.Now(),
-	})
+	}
+	if t.p != nil {
+		fin.MaxStateKeys, fin.MaxStateBytes = t.p.limits.MaxStateKeys, t.p.limits.MaxStateBytes
+	}
+	run, err := t.e.d.State.FinishRun(ctx, t.run.Tenant, t.run.ID, fin)
+	if status == core.RunSucceeded && core.IsCode(err, core.CodeStateTooLarge) {
+		return t.finish(core.RunFailed, core.FailureOf(err), nil)
+	}
 	if err != nil {
 		return err //nolint:wrapcheck // port error passes through
 	}

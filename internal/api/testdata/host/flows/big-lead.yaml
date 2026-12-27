@@ -1,0 +1,10 @@
+# Ready-made flow: tell the team when a lead matching the tenant's rule arrives.
+# Started on a lead's arrival, with { subject } as payload. The lead may
+# not be stored yet: the action then asks to be called again.
+flow: big-lead
+version: 1.0.0
+concurrency: { max: 4 }
+steps:
+  - id: tell
+    uses: host/team.notify@1
+    with: { subject: "{{ trigger.subject }}" }

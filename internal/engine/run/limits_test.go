@@ -1,6 +1,7 @@
 package run_test
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -113,5 +114,53 @@ func TestRetryDueWithinTheTurn(t *testing.T) {
 	}
 	if n := len(h.steps(id)["a"].Attempts); n != 2 {
 		t.Fatalf("%d attempts, want 2", n)
+	}
+}
+
+// A step whose code panics fails; the engine goes on.
+func TestPanickingStepFails(t *testing.T) {
+	h := newH(t)
+	svc := h.fx.Services()
+	svc.Runner = h.fx.Runner // on the step's own goroutine
+	h.ex = run.New(svc, run.Config{CancelPoll: -1})
+	h.ex.Register(h.fx.Worker)
+	h.fx.Runner.ForNode(h.reads("t/boom@1"), func(core.Invocation) (core.Result, error) { panic("boom") })
+	id := h.do("flow: f\nversion: 1.0.0\nsteps:\n  - id: a\n    uses: t/boom@1\n  - id: each\n    uses: t/boom@1\n    for_each: '{{ [1] }}'\n", nil)
+	h.wantRun(id, core.RunFailed, core.CodeRunFailed)
+	for _, rec := range []core.StepRun{h.steps(id)["a"], h.elements(id, "each")[0]} {
+		if rec.Status != core.StepFailed || rec.Failure.Code != core.CodeInternal {
+			t.Errorf("step %s = %s %+v", rec.StepID, rec.Status, rec.Failure)
+		}
+	}
+}
+
+// Elements wait each for their own time: the step going on for one does not
+// send another early.
+func TestElementRetryNotYetDue(t *testing.T) {
+	h := limited(t, core.RunLimits{MaxAttempts: 3, YieldRetries: true})
+	calls := map[int]int{}
+	var mu sync.Mutex
+	h.fx.Runner.ForNode(h.reads("t/read@1"), func(inv core.Invocation) (core.Result, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		i := *inv.Index
+		if calls[i]++; calls[i] > 1 {
+			return coretest.OK("done"), nil
+		}
+		wait := []time.Duration{10 * time.Minute, time.Hour}[i]
+		err := core.New(core.CodeProviderRateLimited, "busy").WithDetail("retry_after_ms", wait.Milliseconds())
+		return core.Result{Outcome: core.OutcomeFailed, Effect: core.EffectNone, Err: err}, nil
+	})
+	id := h.do("flow: f\nversion: 1.0.0\nsteps:\n  - id: a\n    uses: t/read@1\n    for_each: '{{ [1, 2] }}'\n    retry: { max_attempts: 3 }\n", nil)
+	h.fx.Clock.Advance(10 * time.Minute)
+	h.drain()
+	if calls[0] != 2 || calls[1] != 1 {
+		t.Fatalf("calls = %v, want the first element alone sent again", calls)
+	}
+	h.fx.Clock.Advance(time.Hour)
+	h.drain()
+	h.wantRun(id, core.RunSucceeded, "")
+	if calls[1] != 2 {
+		t.Errorf("calls = %v", calls)
 	}
 }

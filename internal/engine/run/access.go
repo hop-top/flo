@@ -94,7 +94,7 @@ func (u *unit) guard(ctx context.Context, in map[string]any) error {
 // inTemplate renders a node-spec field that templates over the step's
 // inputs (trust.class, idempotency_key; node.md §10.1, §11) with `in` bound.
 func (u *unit) inTemplate(src string, in map[string]any) (string, error) {
-	tmpl, err := u.t.p.env.CompileTemplate(src)
+	tmpl, err := u.t.p.nodeEnv.CompileTemplate(src)
 	if err != nil {
 		return "", core.Errorf(core.CodeEvalError, "template %q: %w", src, err)
 	}

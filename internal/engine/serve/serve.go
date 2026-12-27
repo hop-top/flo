@@ -34,6 +34,9 @@ func (e *Engine) Serve(ctx context.Context) error {
 		return err
 	}
 	defer release()
+	if err := e.CheckSecretsKey(ctx); err != nil {
+		return err
+	}
 	if err := e.startup(ctx); err != nil {
 		if ctx.Err() != nil {
 			return nil //nolint:nilerr // stopped while starting: the pass was cut short, not faulty

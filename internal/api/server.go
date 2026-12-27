@@ -83,6 +83,7 @@ func (s *Server) routes() {
 		"DELETE " + t + "/secrets/{name}":      s.deleteSecret,
 		"POST " + t + "/flows":                 s.applyFlow,
 		"GET " + t + "/flows":                  s.listFlows,
+		"DELETE " + t + "/flows/{flow}":        s.deleteFlow,
 		"POST " + t + "/flows/{flow}/activate": s.activateFlow,
 		"POST " + t + "/flows/{flow}/pause":    s.pauseFlow,
 		"POST " + t + "/flows/{flow}/runs":     s.startRun,
@@ -311,7 +312,7 @@ func (s *Server) failure(err error) (int, errorBody) {
 // but that the flow cannot be run with.
 func unprocessable(c core.Code) bool {
 	switch c {
-	case core.CodeEvalError, core.CodeUnresolvedRef, core.CodeExpressionLimit, core.CodeRunLimit, core.CodeInputInvalid:
+	case core.CodeEvalError, core.CodeUnresolvedRef, core.CodeExpressionLimit, core.CodeExpressionForm, core.CodeRunLimit, core.CodeInputInvalid:
 		return true
 	}
 	return false

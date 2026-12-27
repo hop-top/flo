@@ -2,6 +2,7 @@ package serve
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 
 	"hop.top/flo/internal/access/restrict"
 	"hop.top/flo/internal/core"
+	"hop.top/flo/internal/store/sqlite"
 	"hop.top/flo/spec"
 	"hop.top/flo/spec/cel"
 	"hop.top/flo/spec/flowcheck"
@@ -26,6 +28,8 @@ type Flows struct {
 	nodes *Nodes
 	// localHosts is privacy.local_hosts, read by V19.
 	localHosts *node.LocalHosts
+	// store removes versions and flows.
+	store *sqlite.Store
 	// policy is the restriction of a tenant (Engine.Policy).
 	policy func(core.TenantID) (restrict.Policy, bool, error)
 	// puts keeps the count of a service tenant's flows and versions and the
@@ -150,9 +154,21 @@ func (f *Flows) Check(ctx context.Context, tenant core.TenantID, src Source) (Ch
 	if name == "" {
 		name = "flow.yaml"
 	}
-	fl, err := cel.ParseFlow(bytes.NewReader(src.Data), filepath.Base(name))
+	// The document is read first and its expressions compiled only after a
+	// restricted tenant's were seen to be allowed.
+	if err := f.documentSize(tenant, src); err != nil {
+		return Checked{}, err
+	}
+	fl, err := spec.ParseFlow(bytes.NewReader(src.Data), filepath.Base(name))
 	if err != nil {
 		return Checked{}, core.Wrap(core.CodeInvalidFlow, err)
+	}
+	// Before anything expands the flow: see restrict.Policy.Document.
+	if r, refused, err := f.refuseDocument(tenant, fl); err != nil || refused {
+		return Checked{Flow: fl, Report: r}, err
+	}
+	if err := cel.Validate(fl); err != nil {
+		return Checked{}, core.Wrap(core.CodeInvalidFlow, fmt.Errorf("%s: %w", filepath.Base(name), err))
 	}
 	loc, err := f.nodes.Locator(src.Bundle)
 	if err != nil {
@@ -161,10 +177,6 @@ func (f *Flows) Check(ctx context.Context, tenant core.TenantID, src Source) (Ch
 	var flows spec.Locator
 	if src.Bundle != "" {
 		flows = &spec.DirLocator{Dirs: []string{src.Bundle}}
-	}
-	// Before anything expands the flow: see restrict.Policy.Document.
-	if r, refused, err := f.refuseDocument(tenant, fl); err != nil || refused {
-		return Checked{Flow: fl, Report: r}, err
 	}
 	view, err := f.grantView(ctx, tenant)
 	if err != nil {
@@ -211,8 +223,34 @@ func (f *Flows) constants(ctx context.Context, tenant core.TenantID, fl *spec.Fl
 	return nil
 }
 
-// room refuses (too_many) a new flow or version a service tenant has no room
-// for.
+// documentSize refuses a restricted tenant's document before it is read.
+func (f *Flows) documentSize(tenant core.TenantID, src Source) error {
+	if f.policy == nil || len(src.Data) <= restrict.MaxDocumentBytes {
+		return nil
+	}
+	if _, ok, err := f.policy(tenant); err != nil || !ok {
+		return err
+	}
+	return core.Errorf(core.CodeFlowRestricted, "the flow document is larger than %d bytes", restrict.MaxDocumentBytes)
+}
+
+// Delete removes a flow that is not active and has no run open, with its
+// versions, state and triggers. A flow that is not there does nothing.
+func (f *Flows) Delete(ctx context.Context, tenant core.TenantID, flow string) error {
+	if err := core.RequireTenant(tenant); err != nil {
+		return err //nolint:wrapcheck // *core.Error
+	}
+	f.puts.Lock()
+	defer f.puts.Unlock()
+	if err := f.store.DeleteFlow(ctx, tenant, flow); err != nil {
+		return err //nolint:wrapcheck // *core.Error
+	}
+	return f.svc.TrigSync.Unsync(ctx, tenant, flow) //nolint:wrapcheck // port error passes through
+}
+
+// room makes room for a new version of a service tenant's flow, removing old
+// ones that are not active and have no run left; it refuses (too_many) a
+// flow or version there is no room for.
 func (f *Flows) room(ctx context.Context, tenant core.TenantID, name, hash string) error {
 	vs, err := f.svc.Flows.ListVersions(ctx, tenant, name)
 	switch {
@@ -229,8 +267,15 @@ func (f *Flows) room(ctx context.Context, tenant core.TenantID, name, hash strin
 		return err //nolint:wrapcheck // port error passes through
 	case slices.ContainsFunc(vs, func(v core.FlowVersion) bool { return v.Hash == hash }):
 		return nil
-	case len(vs) >= restrict.MaxVersions:
-		return core.Errorf(core.CodeTooMany, "flow %s holds %d versions, the most it may", name, restrict.MaxVersions)
+	}
+	for range len(vs) - restrict.MaxVersions + 1 {
+		removed, err := f.store.PruneVersion(ctx, tenant, name)
+		if err != nil {
+			return err //nolint:wrapcheck // *core.Error
+		}
+		if !removed {
+			return core.Errorf(core.CodeTooMany, "flow %s holds %d versions, the most it may, each active or with runs on record", name, restrict.MaxVersions)
+		}
 	}
 	return nil
 }
@@ -249,8 +294,25 @@ func (f *Flows) refuseDocument(tenant core.TenantID, fl *spec.Flow) (Report, boo
 	if len(vs) == 0 {
 		return Report{}, false, nil
 	}
-	r := Report{Flow: fl.Name, Version: fl.Version, Hash: fl.Hash, Issues: restrictedIssues(vs), Errors: len(vs)}
+	issues := restrictedIssues(vs)
+	for i, v := range vs {
+		if v.Invalid {
+			issues[i].Code = string(core.CodeInvalidFlow)
+		}
+	}
+	// A refusal goes before what is merely unreadable.
+	slices.SortStableFunc(issues, func(a, b Issue) int {
+		return cmp.Compare(b2i(a.Code == string(core.CodeInvalidFlow)), b2i(b.Code == string(core.CodeInvalidFlow)))
+	})
+	r := Report{Flow: fl.Name, Version: fl.Version, Hash: fl.Hash, Issues: issues, Errors: len(vs)}
 	return r, true, nil
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func restrictedIssues(vs []restrict.Violation) []Issue {
@@ -260,6 +322,9 @@ func restrictedIssues(vs []restrict.Violation) []Issue {
 			Code: string(core.CodeFlowRestricted), Severity: string(flowcheck.SeverityError),
 			Step: v.Step, Field: v.Field, Message: v.Message,
 		})
+		if v.Code != "" {
+			out[len(out)-1].Code = string(v.Code)
+		}
 	}
 	return out
 }

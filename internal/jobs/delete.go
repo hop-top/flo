@@ -15,8 +15,9 @@ const (
 
 // DeleteTenant removes every job of the tenant, whatever its status.
 func (q *Queue) DeleteTenant(ctx context.Context, tenant core.TenantID) error {
-	// secure_delete overwrites what is deleted and the checkpoint empties the
-	// write-ahead log, so nothing of the tenant stays in the file.
+	// Earlier updates left copies of the rows in free space, and in the
+	// write-ahead log: the file is rewritten and the log emptied, so nothing
+	// of the tenant stays.
 	conn, err := q.db.Conn(ctx)
 	if err != nil {
 		return internal(err)
@@ -26,9 +27,9 @@ func (q *Queue) DeleteTenant(ctx context.Context, tenant core.TenantID) error {
 		q    string
 		args []any
 	}{
-		{`PRAGMA secure_delete = ON`, nil},
 		{`DELETE FROM jobs WHERE ` + ownedByTenant, []any{string(tenant)}},
 		{`DELETE FROM flo_job_keys WHERE tenant = ?`, []any{string(tenant)}},
+		{`VACUUM`, nil},
 		{`PRAGMA wal_checkpoint(TRUNCATE)`, nil},
 	} {
 		if _, err := conn.ExecContext(ctx, stmt.q, stmt.args...); err != nil {
