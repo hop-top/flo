@@ -1,10 +1,12 @@
 package jobs
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -33,6 +35,9 @@ type WorkerOptions struct {
 	// PruneInterval is how often finished jobs are pruned. Default
 	// min(Retention, DefaultPruneInterval).
 	PruneInterval time.Duration
+	// TenantShare is the most jobs of one tenant running at once; zero sets no
+	// share.
+	TenantShare int
 	// Logger receives queue errors and handler failures; slog.Default when nil.
 	Logger *slog.Logger
 }
@@ -101,15 +106,23 @@ type gate struct {
 	cond    *sync.Cond
 	stopped bool
 	n       int
+
+	// claims keeps counting a tenant's jobs and claiming one together.
+	claims sync.Mutex
+	share  int
+	busy   map[core.TenantID]int
+	held   map[string]core.TenantID // job id -> tenant
+	served map[core.TenantID]uint64 // the claim a tenant had last
+	turns  uint64
 }
 
-func newGate(q *Queue) *gate {
-	g := &gate{Service: q.eng, q: q}
+func newGate(q *Queue, share int) *gate {
+	g := &gate{Service: q.eng, q: q, share: share, busy: map[core.TenantID]int{}, held: map[string]core.TenantID{}, served: map[core.TenantID]uint64{}}
 	g.cond = sync.NewCond(&g.mu)
 	return g
 }
 
-func (g *gate) Claim(ctx context.Context, queue, worker string) (*job.Job, error) {
+func (g *gate) Claim(ctx context.Context, _, worker string) (*job.Job, error) {
 	g.mu.Lock()
 	if g.stopped {
 		g.mu.Unlock()
@@ -117,15 +130,56 @@ func (g *gate) Claim(ctx context.Context, queue, worker string) (*job.Job, error
 	}
 	g.n++
 	g.mu.Unlock()
-	j, err := g.Service.Claim(ctx, queue, worker)
+	j, err := g.claim(ctx, worker)
 	if err != nil || j == nil {
-		g.settle()
+		g.settle("")
 	}
-	return j, err //nolint:wrapcheck // kit service error passes through
+	return j, err
+}
+
+// claim takes a job of the tenant, among those below their share, that was
+// served longest ago: a backlog of one tenant, quick jobs included, goes in
+// turns with the others' and never ahead of them.
+func (g *gate) claim(ctx context.Context, worker string) (*job.Job, error) {
+	g.claims.Lock()
+	defer g.claims.Unlock()
+	queues, err := g.q.dueQueues(ctx)
+	if err != nil {
+		return nil, err
+	}
+	slices.SortStableFunc(queues, func(a, b string) int {
+		return cmp.Compare(g.served[tenantOf(a)], g.served[tenantOf(b)])
+	})
+	for _, queue := range queues {
+		t := tenantOf(queue)
+		g.mu.Lock()
+		full := g.share > 0 && t != "" && g.busy[t] >= g.share
+		g.mu.Unlock()
+		if full {
+			continue
+		}
+		j, err := g.Service.Claim(ctx, queue, worker)
+		if err != nil {
+			return nil, err //nolint:wrapcheck // kit service error passes through
+		}
+		if j == nil {
+			continue
+		}
+		g.turns++
+		g.served[t] = g.turns
+		if t != "" {
+			g.mu.Lock()
+			g.busy[t]++
+			g.held[j.ID] = t
+			g.mu.Unlock()
+		}
+		return j, nil
+	}
+	return nil, nil //nolint:nilnil // kit's "no job"
 }
 
 func (g *gate) Complete(ctx context.Context, id string, result any) error {
-	defer g.settle()
+	defer g.settle(id)
 	j, _ := g.Get(ctx, id)
 	err := g.Service.Complete(ctx, id, result)
 	if err == nil && j != nil {
@@ -135,7 +189,7 @@ func (g *gate) Complete(ctx context.Context, id string, result any) error {
 }
 
 func (g *gate) Fail(ctx context.Context, id string, opts job.FailOpts) error {
-	defer g.settle()
+	defer g.settle(id)
 	j, _ := g.Get(ctx, id)
 	err := g.Service.Fail(ctx, id, opts)
 	if err == nil && j != nil {
@@ -144,8 +198,14 @@ func (g *gate) Fail(ctx context.Context, id string, opts job.FailOpts) error {
 	return err //nolint:wrapcheck // kit service error passes through
 }
 
-func (g *gate) settle() {
+func (g *gate) settle(id string) {
 	g.mu.Lock()
+	if t, ok := g.held[id]; ok {
+		delete(g.held, id)
+		if g.busy[t]--; g.busy[t] <= 0 {
+			delete(g.busy, t)
+		}
+	}
 	g.n--
 	g.cond.Broadcast()
 	g.mu.Unlock()
@@ -182,7 +242,7 @@ func (w *Worker) Serve(ctx context.Context) error {
 	}
 	w.mu.Unlock()
 
-	g := newGate(w.q)
+	g := newGate(w.q, w.opts.TenantShare)
 	var wg sync.WaitGroup
 	for i := 1; i <= w.opts.Pollers; i++ {
 		p := &job.Poller{

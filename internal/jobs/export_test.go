@@ -19,7 +19,11 @@ func ClaimedBy(q *Queue, id core.JobID) (string, error) {
 // ClaimAs claims the next job as worker and never settles it: a worker that
 // was killed mid-job.
 func ClaimAs(q *Queue, worker string) error {
-	_, err := q.eng.Claim(context.Background(), QueueName, worker)
+	queues, err := q.dueQueues(context.Background())
+	if err != nil || len(queues) == 0 {
+		return err
+	}
+	_, err = q.eng.Claim(context.Background(), queues[0], worker)
 	return err //nolint:wrapcheck // test helper
 }
 

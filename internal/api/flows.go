@@ -3,8 +3,11 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"net/http"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"hop.top/flo/internal/core"
@@ -18,6 +21,9 @@ const (
 	maxDocument = 256 << 10
 	maxFlowName = 128
 	maxNames    = 50
+	// flowPage is the default and the largest page of the flow list.
+	flowPage = 50
+	flowTag  = "f1:"
 )
 
 type versionView struct {
@@ -120,14 +126,13 @@ func (s *Server) listFlows(ctx context.Context, r *http.Request, t core.TenantID
 	if len(names) > maxNames {
 		return 0, nil, core.Errorf(core.CodeUsage, "name: at most %d", maxNames)
 	}
+	var next *string
 	if len(names) == 0 {
-		all, err := s.eng.Services.Flows.ListFlows(ctx, t)
+		page, cursor, err := s.pageFlows(ctx, r, t)
 		if err != nil {
-			return 0, nil, err //nolint:wrapcheck // *core.Error
+			return 0, nil, err
 		}
-		for _, f := range all {
-			names = append(names, f.Name)
-		}
+		names, next = page, cursor
 	}
 	flows, missing := []flowView{}, []string{}
 	for _, n := range names {
@@ -141,7 +146,47 @@ func (s *Server) listFlows(ctx context.Context, r *http.Request, t core.TenantID
 			flows = append(flows, v)
 		}
 	}
-	return http.StatusOK, map[string]any{"flows": flows, "missing": missing}, nil
+	return http.StatusOK, map[string]any{"flows": flows, "missing": missing, "next_cursor": next}, nil
+}
+
+// pageFlows is one page of the tenant's flow names, in name order, and the
+// cursor of the next, nil on the last.
+func (s *Server) pageFlows(ctx context.Context, r *http.Request, t core.TenantID) ([]string, *string, error) {
+	q := r.URL.Query()
+	limit := flowPage
+	if l := q.Get("limit"); l != "" {
+		n, err := strconv.Atoi(l)
+		if err != nil || n < 1 || n > flowPage {
+			return nil, nil, core.Errorf(core.CodeUsage, "limit: want 1 to %d", flowPage)
+		}
+		limit = n
+	}
+	after := ""
+	if c := q.Get("cursor"); c != "" {
+		b, err := base64.RawURLEncoding.DecodeString(c)
+		rest, ok := strings.CutPrefix(string(b), flowTag)
+		if err != nil || !ok || rest == "" {
+			return nil, nil, core.New(core.CodeUsage, "cursor: not a cursor of this API")
+		}
+		after = rest
+	}
+	all, err := s.eng.Services.Flows.ListFlows(ctx, t)
+	if err != nil {
+		return nil, nil, err //nolint:wrapcheck // *core.Error
+	}
+	var names []string
+	for _, f := range all {
+		if f.Name > after {
+			names = append(names, f.Name)
+		}
+	}
+	slices.Sort(names)
+	if len(names) <= limit {
+		return names, nil, nil
+	}
+	names = names[:limit]
+	c := base64.RawURLEncoding.EncodeToString([]byte(flowTag + names[limit-1]))
+	return names, &c, nil
 }
 
 type versionRef struct {

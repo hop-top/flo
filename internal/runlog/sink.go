@@ -16,7 +16,8 @@ import (
 // fileSink is the flo sink: it appends bus.MarshalCloudEvent lines to the
 // event's run file, chosen by its tenant extension and subject.
 type fileSink struct {
-	dir func(core.TenantID) string
+	dir       func(core.TenantID) string
+	engineMax func(core.TenantID) int64
 
 	mu     sync.Mutex
 	counts map[string]*count
@@ -133,6 +134,13 @@ func (s *fileSink) Drain(_ context.Context, e bus.Event) error {
 	if err != nil {
 		return core.Wrap(core.CodeInternal, err)
 	}
+	if e.Subject == "" && s.engineMax != nil {
+		if most := s.engineMax(t); most > 0 && c.size+int64(len(line)) >= most {
+			if c, err = s.trim(path, most/2); err != nil {
+				return err
+			}
+		}
+	}
 	out := append(line, '\n')
 	if c.torn { // end the half-written line a crash left, so ours parses
 		out = append([]byte{'\n'}, out...)
@@ -152,6 +160,30 @@ func (s *fileSink) Drain(_ context.Context, e bus.Event) error {
 	c.n++
 	c.torn = false
 	return nil
+}
+
+// trim keeps the newest whole lines of the file within keep bytes.
+func (s *fileSink) trim(path string, keep int64) (*count, error) {
+	b, err := os.ReadFile(path) //nolint:gosec // validated path
+	if err != nil {
+		return nil, core.Wrap(core.CodeInternal, err)
+	}
+	if from := int64(len(b)) - keep; from > 0 {
+		if i := bytes.IndexByte(b[from-1:], '\n'); i >= 0 {
+			b = b[from+int64(i):]
+		} else {
+			b = nil
+		}
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return nil, core.Wrap(core.CodeInternal, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return nil, core.Wrap(core.CodeInternal, err)
+	}
+	delete(s.counts, path)
+	return s.state(path)
 }
 
 // Close implements bus.Sink.

@@ -150,8 +150,6 @@ func (e *Engine) PurgeTenant(ctx context.Context, t core.TenantID) error {
 	if err := core.RequireTenant(t); err != nil {
 		return err //nolint:wrapcheck // *core.Error
 	}
-	e.purge.Lock()
-	defer e.purge.Unlock()
 	reg := e.Store.Registry()
 	_, marked, err := reg.Service(t)
 	if err != nil {
@@ -163,8 +161,15 @@ func (e *Engine) PurgeTenant(ctx context.Context, t core.TenantID) error {
 		}
 		return nil
 	}
+	// The tenant's own work ends before the lock every purge takes: a slow
+	// step of one tenant does not hold up the removal of another.
 	done := e.gates.close(t)
 	defer done()
+	e.purge.Lock()
+	defer e.purge.Unlock()
+	if _, marked, err = reg.Service(t); err != nil || !marked {
+		return err //nolint:wrapcheck // *core.Error; else another purge did it
+	}
 	if err := e.Queue.DeleteTenant(ctx, t); err != nil {
 		return err //nolint:wrapcheck // *core.Error
 	}
@@ -226,6 +231,41 @@ func (e *Engine) PurgeRuns(ctx context.Context, t core.TenantID) (int, error) {
 		return 0, err //nolint:wrapcheck // *core.Error
 	}
 	return len(ids), nil
+}
+
+// ForeignTenants are the tenants of the data root that the service did not
+// make and that are in use: a flow or a run, or any tenant but the engine's
+// own, which opening the engine creates.
+func (e *Engine) ForeignTenants(ctx context.Context) ([]core.TenantID, error) {
+	all, err := e.Services.Tenants.List(ctx)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // port error passes through
+	}
+	var out []core.TenantID
+	for _, t := range all {
+		_, service, err := e.Policy(t)
+		if err != nil {
+			return nil, err
+		}
+		if service {
+			continue
+		}
+		if t == e.Config.Tenant {
+			flows, err := e.Services.Flows.ListFlows(ctx, t)
+			if err != nil {
+				return nil, err //nolint:wrapcheck // port error passes through
+			}
+			runs, err := e.Services.Runs.ListRuns(ctx, t, core.RunFilter{Limit: 1})
+			if err != nil {
+				return nil, err //nolint:wrapcheck // port error passes through
+			}
+			if len(flows) == 0 && len(runs) == 0 {
+				continue
+			}
+		}
+		out = append(out, t)
+	}
+	return out, nil
 }
 
 // Use takes the tenant for one piece of work: it cannot be purged until

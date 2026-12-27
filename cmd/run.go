@@ -378,12 +378,12 @@ func lookupKey(ctx context.Context, s *core.Services, tenant core.TenantID, a cr
 	if err != nil {
 		return core.Run{}, false, core.Wrap(core.CodeInvalidFlow, err)
 	}
-	vars, err := specrun.ResolveVars(f, provided)
+	vars, err := specrun.CoerceGiven(f, provided)
 	if err != nil {
 		return core.Run{}, false, core.Wrap(core.CodeInvalidVar, err).WithSuggestion("--var name=value, typed per the flow's vars")
 	}
 	err = core.CheckRepeat(core.StartRequest{
-		Vars: vars, IdemKey: a.key, Trigger: core.TriggerInfo{Kind: specrun.TriggerManual, Payload: payload},
+		Vars: vars, IdemKey: a.key, AnyKind: true, Trigger: core.TriggerInfo{Payload: payload},
 	}, r)
 	return r, err == nil, err
 }

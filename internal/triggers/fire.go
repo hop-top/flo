@@ -94,7 +94,10 @@ func (s *Scheduler) handleFire(ctx context.Context, j core.Job) error {
 // other error fails the job so it retries.
 func (s *Scheduler) start(ctx context.Context, rec core.TriggerRecord, req core.StartRequest, key string, at time.Time) error {
 	res, err := s.Starter.Start(ctx, req)
-	if core.IsCode(err, core.CodeFlowNotActive) || core.IsCode(err, core.CodeFlowNotFound) {
+	// An expression that cannot be evaluated for this fire will not be on a
+	// retry either.
+	if code := core.CodeOf(err); code == core.CodeFlowNotActive || code == core.CodeFlowNotFound ||
+		code == core.CodeEvalError || code == core.CodeUnresolvedRef || code == core.CodeExpressionLimit {
 		var ce *core.Error
 		_ = errors.As(err, &ce)
 		s.record(ctx, rec, core.Fire{Key: key, At: at, Outcome: core.FireSkipped, Reason: string(ce.Code)},

@@ -79,3 +79,33 @@ func TestReconcileRequeuesOrphans(t *testing.T) {
 		t.Errorf("second pass re-queued %v %v", again, err)
 	}
 }
+
+// A run that ended without its group being released leaves no queued run
+// waiting after a restart.
+func TestReconcileReleasesStrandedGroup(t *testing.T) {
+	root := t.TempDir()
+	clock := coretest.NewClock(coretest.Epoch)
+	st := sqlite.Open(root, sqlite.Options{Clock: clock, NoSync: true})
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Tenants.Ensure(bg, T); err != nil {
+		t.Fatal(err)
+	}
+	q := openQueue(t, filepath.Join(root, "jobs.db"), clock, 0)
+	for id, admitted := range map[core.RunID]bool{"run_a": true, "run_b": false} {
+		if _, _, err := st.Runs.CreateRun(bg, core.NewRun{ID: id, Tenant: T, Flow: core.FlowRef{Name: "w"}, Group: "w", GroupMax: 1, Admitted: admitted}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.State.FinishRun(bg, T, "run_a", core.RunFinish{Status: core.RunSucceeded}); err != nil {
+		t.Fatal(err)
+	}
+	starter := core.NewStarter(core.StarterDeps{Clock: clock, IDs: core.SystemIDs{}, Runs: st.Runs, Groups: st.Groups, Jobs: q})
+	_, err := jobs.Reconcile(bg, jobs.ReconcileDeps{Tenants: st.Tenants, Runs: st.Runs, Jobs: q, Resumer: jobs.NewResumer(q), Starter: starter})
+	if err != nil {
+		t.Fatal(err)
+	}
+	js, err := q.List(bg, core.JobFilter{Tenant: T, Key: "run_b"})
+	if err != nil || len(js) != 1 {
+		t.Fatalf("jobs of the queued run = %v, %v", js, err)
+	}
+}

@@ -33,6 +33,8 @@ type plan struct {
 	bundle string
 	// config is the `config` namespace the tenant's expressions read.
 	config map[string]any
+	// limits bound the run.
+	limits core.RunLimits
 }
 
 // stepPlan is one expanded step.
@@ -89,6 +91,12 @@ func (e *Executor) loadPlan(ctx context.Context, run core.Run) (*plan, error) {
 			return nil, err
 		}
 	}
+	var limits core.RunLimits
+	if e.cfg.Limits != nil {
+		if limits, err = e.cfg.Limits(run.Tenant); err != nil {
+			return nil, err
+		}
+	}
 	steps, err := expandSteps(f, fv.Bundle)
 	if err != nil {
 		return nil, core.Wrap(core.CodeInvalidFlow, err)
@@ -100,11 +108,11 @@ func (e *Executor) loadPlan(ctx context.Context, run core.Run) (*plan, error) {
 	}
 	ef := *f
 	ef.Steps = steps
-	env, err := cel.EnvForFlow(&ef)
+	env, err := cel.EnvForFlow(&ef, cel.WithLimits(limits.Expr))
 	if err != nil {
 		return nil, core.Wrap(core.CodeInternal, err)
 	}
-	p := &plan{config: config, flow: &ef, settings: set, env: env, byID: map[string]*stepPlan{}, staticSteps: map[string]any{}, bundle: fv.Bundle}
+	p := &plan{limits: limits, config: config, flow: &ef, settings: set, env: env, byID: map[string]*stepPlan{}, staticSteps: map[string]any{}, bundle: fv.Bundle}
 	for i := range steps {
 		sp, err := e.compileStep(ctx, p, run, &steps[i], i)
 		if err != nil {

@@ -16,8 +16,11 @@ import (
 func (u *unit) runForEach(ctx context.Context) stepResult {
 	t, sp := u.t, u.sp
 	u.rec = t.recFor(sp, nil)
-	v, err := sp.forEach.Render(u.act)
+	v, err := sp.forEach.RenderContext(ctx, u.act)
 	if err != nil {
+		if ctx.Err() != nil {
+			return u.stopped(ctx, nil)
+		}
 		if u.absentRead(err) {
 			return u.end(core.StepSkipped, core.ReasonUpstreamSkipped, nil, nil)
 		}
@@ -32,6 +35,12 @@ func (u *unit) runForEach(ctx context.Context) stepResult {
 		return u.fail(core.Wrap(core.CodeInternal, err))
 	}
 	list, _ = norm.([]any)
+	if max := t.p.limits.MaxItems; max > 0 && len(list) > max {
+		return u.fail(core.Errorf(core.CodeRunLimit, "for_each: %d items, at most %d", len(list), max))
+	}
+	if err := t.reserve(len(list) - len(t.elems[sp.step.ID])); err != nil {
+		return u.fail(err)
+	}
 
 	first := u.rec.StartedAt == nil
 	if first {
@@ -56,6 +65,9 @@ func (u *unit) runForEach(ctx context.Context) stepResult {
 		units[i] = eu
 		if eu.rec.Status.Terminal() {
 			results[i] = stepResult{status: eu.rec.Status, reason: eu.rec.Reason, output: eu.rec.Output, failure: eu.rec.Failure}
+			if eu.rec.Status == core.StepFailed {
+				failed.Store(true)
+			}
 			continue
 		}
 		if (failed.Load() && sp.set.OnItemError == specrun.OnItemErrorFail) || ctx.Err() != nil || t.budgetHit() != nil {
@@ -70,7 +82,7 @@ func (u *unit) runForEach(ctx context.Context) stepResult {
 		go func() {
 			defer wg.Done()
 			defer func() { <-slots }()
-			r := eu.runUnit(ctx)
+			r := eu.guarded(func() stepResult { return eu.runUnit(ctx) })
 			results[i] = r
 			if r.status == core.StepFailed {
 				failed.Store(true)

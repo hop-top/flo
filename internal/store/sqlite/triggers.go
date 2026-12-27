@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	"hop.top/flo/internal/access/restrict"
 	"hop.top/flo/internal/core"
 )
 
@@ -131,7 +132,13 @@ func (s *TriggerStore) RecordFire(ctx context.Context, f core.Fire) error {
 		return internal(err)
 	}
 	return s.s.tx(ctx, f.Tenant, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO fires (flow, trig, doc) VALUES (?, ?, ?)`, f.Flow, string(f.Trigger), string(b))
+		if _, err := tx.ExecContext(ctx, `INSERT INTO fires (flow, trig, doc) VALUES (?, ?, ?)`, f.Flow, string(f.Trigger), string(b)); err != nil {
+			return internal(err)
+		}
+		if _, service, err := s.s.reg.Service(f.Tenant); err != nil || !service {
+			return err //nolint:wrapcheck // *core.Error
+		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM fires WHERE seq <= (SELECT seq FROM fires ORDER BY seq DESC LIMIT 1 OFFSET ?)`, restrict.MaxFires)
 		return internal(err)
 	})
 }

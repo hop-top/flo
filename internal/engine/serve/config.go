@@ -62,6 +62,10 @@ type Config struct {
 	Interval      time.Duration
 	StaleInterval time.Duration
 	ShutdownGrace time.Duration
+	// TenantShare is the most jobs of one tenant running at once, so that one
+	// tenant never holds every worker. Zero takes a quarter of the pollers, at
+	// least one, when there is a platform pack, else no share.
+	TenantShare int
 	// ClaimTTL is how long a claimed job lives without a heartbeat: the time a
 	// killed engine's runs wait before another one picks them up. Zero is
 	// jobs.DefaultClaimTTL.
@@ -131,6 +135,9 @@ type Config struct {
 	// purged.
 	RunsRetention time.Duration
 
+	// SecretsKeeper, when set, encrypts the secrets of service tenants at
+	// rest.
+	SecretsKeeper secret.Keeper
 	// Exec starts every process; HTTP sends every request of declared HTTP
 	// nodes and the eva check; Secrets resolves secret references. Nil takes
 	// the real implementation (kit sideeffect real; the environment).

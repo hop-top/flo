@@ -13,8 +13,10 @@ import (
 
 	kitcli "hop.top/kit/go/console/cli"
 	"hop.top/kit/go/console/output"
+	"hop.top/kit/go/core/identity"
 	"hop.top/kit/go/storage/secret"
 	secretfile "hop.top/kit/go/storage/secret/file"
+	secretlocal "hop.top/kit/go/storage/secret/local"
 
 	"hop.top/flo/internal/api"
 	"hop.top/flo/internal/core"
@@ -34,8 +36,15 @@ const (
 	// defaultRunsRetention is how long a service keeps run history.
 	defaultRunsRetention = "2160h" // 90 days
 
-	configAPIListen      = "api.listen"
-	configAPIPack        = "api.pack"
+	configAPIListen     = "api.listen"
+	configAPIPack       = "api.pack"
+	configShareDataRoot = "api.share_data_root"
+	// EnvSecretsKey holds the key that encrypts service tenants' secrets at
+	// rest: a PEM PKCS #8 Ed25519 private key. Read from the environment only.
+	EnvSecretsKey = "FLO_SECRETS_KEY" //nolint:gosec // the name of a variable
+	// apiPollers is the default number of workers of a service: a tenant's
+	// share is a quarter of them.
+	apiPollers           = "16"
 	configRunsRetention  = "runs.retention"
 	configActivationGate = "engine.activation_gate"
 )
@@ -60,6 +69,8 @@ func apiServeCmd(root *kitcli.Root, eng EngineFunc) *cobra.Command {
 		Short: "Run the engine and its HTTP API",
 		Long: "Run the engine with the HTTP API of docs/spec/service-api.yaml until SIGINT or SIGTERM. " +
 			"It takes the place of `flo engine serve`: one of the two serves a data root. " +
+			"Its data root is its own: it refuses one holding tenants made otherwise unless api.share_data_root is true. " +
+			"With FLO_SECRETS_KEY (a PEM Ed25519 private key) the tenants' secrets are encrypted at rest. " +
 			"Set api.pack (FLO_API_PACK) to the installed pack holding the platform's actions, and the " +
 			"service token (at least 32 characters) in FLO_API_TOKEN or in <data root>/secrets/" + apiTokenKey + ". " +
 			"It listens on a loopback or private address only, without TLS. Unless configured otherwise, " +
@@ -88,6 +99,7 @@ func apiServeCmd(root *kitcli.Root, eng EngineFunc) *cobra.Command {
 			// What a service defaults to; any configured value wins.
 			root.Viper.SetDefault(configActivationGate, serve.GateValidated)
 			root.Viper.SetDefault(configRunsRetention, defaultRunsRetention)
+			root.Viper.SetDefault("engine.pollers", apiPollers)
 			root.Viper.SetDefault("jobs.retention", root.Viper.GetString(configRunsRetention))
 		}
 		ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
@@ -95,6 +107,17 @@ func apiServeCmd(root *kitcli.Root, eng EngineFunc) *cobra.Command {
 		e, err := eng(ctx)
 		if err != nil {
 			return err
+		}
+		if setting(root, "FLO_API_SHARE_DATA_ROOT", configShareDataRoot) != "true" {
+			foreign, err := e.ForeignTenants(ctx)
+			if err != nil {
+				return err //nolint:wrapcheck // *core.Error
+			}
+			if len(foreign) > 0 {
+				return core.Errorf(core.CodeUsage, "the data root %s holds tenants this service did not make (%v): give the service its own",
+					e.Config.Root, foreign).
+					WithSuggestion("set FLO_DATA_DIR to an empty directory, or " + configShareDataRoot + "=true to serve them as they are")
+			}
 		}
 		token, err := serviceToken(ctx, e.Config.Root)
 		if err != nil {
@@ -130,6 +153,20 @@ func apiServeCmd(root *kitcli.Root, eng EngineFunc) *cobra.Command {
 		{When: "the service runs", Suggest: "flo status", Reason: "see the engine it runs"},
 	})
 	return c
+}
+
+// secretsKeeper is the encryption at rest of service secrets, nil without a
+// key.
+func secretsKeeper() (secret.Keeper, error) {
+	raw := os.Getenv(EnvSecretsKey)
+	if raw == "" {
+		return nil, nil //nolint:nilnil // no key: stored as they are
+	}
+	kp, err := identity.ParsePrivateKey([]byte(raw))
+	if err != nil {
+		return nil, core.Errorf(core.CodeUsage, "%s: want a PEM PKCS #8 Ed25519 private key", EnvSecretsKey)
+	}
+	return secretlocal.NewKeeper(kp), nil
 }
 
 // serviceToken reads the token: the environment, else the secret file.

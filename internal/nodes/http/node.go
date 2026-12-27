@@ -86,7 +86,7 @@ func NewClient() *http.Client {
 // Plan renders the request without sending it (dry run). The secret is
 // shown by name.
 func (x *Executor) Plan(inv core.Invocation) (map[string]any, *core.Error) {
-	req, err := render1(inv)
+	req, err := render1(inv, false)
 	if err != nil {
 		return nil, err
 	}
@@ -108,7 +108,7 @@ func (x *Executor) Plan(inv core.Invocation) (map[string]any, *core.Error) {
 	return out, nil
 }
 
-func render1(inv core.Invocation) (Request, *core.Error) {
+func render1(inv core.Invocation, pinned bool) (Request, *core.Error) {
 	env, err := render.Shared()
 	if err != nil {
 		return Request{}, core.Wrap(core.CodeInternal, err)
@@ -120,8 +120,13 @@ func render1(inv core.Invocation) (Request, *core.Error) {
 	rq := spec.Request
 	act := render.Scope{In: inv.In, Config: inv.Config, Run: inv.Run, Admission: inv.Admission}.Activation()
 	req := Request{Method: strings.ToUpper(rq.Method), Auth: rq.Auth, IdempotencyKey: inv.IdempotencyKey}
-	raw, err := env.String(rq.URL, act)
-	if err != nil {
+	var raw string
+	if pinned {
+		var perr *core.Error
+		if raw, perr = boundURL(env, rq.URL, act); perr != nil {
+			return Request{}, perr
+		}
+	} else if raw, err = env.String(rq.URL, act); err != nil {
 		return Request{}, render.Fail("request.url", err)
 	}
 	u, err := url.Parse(raw)
@@ -192,7 +197,8 @@ func addQuery(q url.Values, k string, v any) {
 // Execute sends the request once. A failure of the step is a Result with
 // OutcomeFailed; the error return is for faults of the engine.
 func (x *Executor) Execute(ctx context.Context, inv core.Invocation) (core.Result, error) {
-	req, rerr := render1(inv)
+	_, pinned := core.PinnedOrigins(ctx)
+	req, rerr := render1(inv, pinned)
 	if rerr != nil {
 		return fail(core.Result{}, rerr, core.EffectNone), nil
 	}

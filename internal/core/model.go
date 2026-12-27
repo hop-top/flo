@@ -93,6 +93,7 @@ const (
 	ReasonHuman             StepReason = "human"              // parked on a human step
 	ReasonUncertain         StepReason = "uncertain"          // unknown outcome of a non-repeatable step (flow.md §7.9)
 	ReasonAdmissionDeferred StepReason = "admission_deferred" // the admission backend has not decided
+	ReasonRetry             StepReason = "retry_backoff"      // waiting for its next attempt (RetryAt)
 )
 
 // Cost is money and tokens spent. Model nodes report it with their result.
@@ -376,6 +377,8 @@ type StepRun struct {
 	// Approval is the approval the step is parked on, once opened.
 	Approval ApprovalID `json:"approval,omitempty"`
 	Failure  *Failure   `json:"failure,omitempty"`
+	// RetryAt is when a step waiting for its next attempt makes it.
+	RetryAt *time.Time `json:"retry_at,omitempty"`
 
 	CreatedAt  time.Time  `json:"created_at"`
 	UpdatedAt  time.Time  `json:"updated_at"`

@@ -5,6 +5,7 @@
 package render
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -153,6 +154,16 @@ func (e *Env) Value(v any, act cel.Activation) (any, error) {
 		return out, nil
 	}
 	return v, nil
+}
+
+// Placed renders a string template, passing each placeholder's value through
+// place with the text built before it.
+func (e *Env) Placed(ctx context.Context, src string, act cel.Activation, place func(before string, refs cel.Refs, v any) (string, error)) (string, error) {
+	t, err := e.env.CompileTemplate(src)
+	if err != nil {
+		return "", fmt.Errorf("compile %q: %w", src, err)
+	}
+	return t.RenderPlaced(ctx, act, place) //nolint:wrapcheck // classified by the caller
 }
 
 // String renders a string template to text. A null renders as "".

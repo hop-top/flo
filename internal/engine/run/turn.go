@@ -22,6 +22,7 @@ import (
 type waitRef struct {
 	approval core.ApprovalID // set for an approval
 	receipt  core.ReceiptID  // set for a deferred admission
+	retry    time.Time       // set for a step waiting for its next attempt
 }
 
 func (w waitRef) event() string {
@@ -76,6 +77,10 @@ type turn struct {
 	recs  map[string]core.StepRun
 	elems map[string]map[int]core.StepRun
 
+	// records and bytes are what the run holds, counted against its limits.
+	records atomic.Int64
+	bytes   atomic.Int64
+
 	mu  sync.Mutex
 	hit *budget.Exceeded
 }
@@ -86,13 +91,17 @@ func (e *Executor) newTurn(ctx context.Context, run core.Run, p *plan) *turn {
 	if p != nil {
 		n += len(p.steps)
 	}
+	parallel := e.cfg.MaxParallel
+	if p != nil && p.limits.MaxParallel > 0 {
+		parallel = min(parallel, p.limits.MaxParallel)
+	}
 	var limits specrun.Budget
 	if p != nil {
 		limits = p.settings.Budget
 	}
 	return &turn{
 		e: e, run: run, p: p, meter: budget.New(e.d.Clock, limits, run.Usage),
-		stopCtx: sctx, stop: stop, sem: make(chan struct{}, e.cfg.MaxParallel), done: make(chan stepDone, n),
+		stopCtx: sctx, stop: stop, sem: make(chan struct{}, parallel), done: make(chan stepDone, n),
 		status: map[string]core.StepStatus{}, reason: map[string]core.StepReason{}, failure: map[string]*core.Failure{},
 		results: map[string]any{}, waits: map[string][]waitRef{}, inflight: map[string]bool{}, probed: map[string]bool{},
 		recs: map[string]core.StepRun{}, elems: map[string]map[int]core.StepRun{},
@@ -109,8 +118,14 @@ func (t *turn) load(ctx context.Context) error {
 	if err != nil {
 		return err //nolint:wrapcheck // port error passes through
 	}
+	var bytes, elements int
 	for _, s := range steps {
+		bytes += t.sizeOf(s.Inputs) + t.sizeOf(s.Raw)
+		if s.Element != nil || !t.isForEach(s.StepID) {
+			bytes += t.sizeOf(s.Output)
+		}
 		if s.Element != nil {
+			elements++
 			if t.elems[s.StepID] == nil {
 				t.elems[s.StepID] = map[int]core.StepRun{}
 			}
@@ -130,6 +145,49 @@ func (t *turn) load(ctx context.Context) error {
 			t.status[s.StepID] = core.StepPending
 		}
 	}
+	t.bytes.Store(int64(bytes))
+	steps0 := 0
+	if t.p != nil {
+		steps0 = len(t.p.steps)
+	}
+	t.records.Store(int64(steps0 + elements))
+	return nil
+}
+
+// sizeOf is a recorded value against the run's data limit.
+func (t *turn) sizeOf(v any) int {
+	if v == nil || t.p == nil || t.p.limits.MaxRunBytes <= 0 {
+		return 0
+	}
+	return cel.ValueSize(v, t.p.limits.MaxRunBytes)
+}
+
+func (t *turn) isForEach(id string) bool {
+	if t.p == nil {
+		return false
+	}
+	sp := t.p.byID[id]
+	return sp != nil && sp.forEach != nil
+}
+
+// hold counts values the run is about to record against its data limit.
+func (t *turn) hold(vs ...any) error {
+	n := 0
+	for _, v := range vs {
+		n += t.sizeOf(v)
+	}
+	if n > 0 && t.bytes.Add(int64(n)) > int64(t.p.limits.MaxRunBytes) {
+		return core.Errorf(core.CodeRunLimit, "the run's inputs and outputs are larger than %d bytes", t.p.limits.MaxRunBytes)
+	}
+	return nil
+}
+
+// reserve counts n more element records against the run's record limit.
+func (t *turn) reserve(n int) error {
+	max := t.p.limits.MaxRecords
+	if max > 0 && n > 0 && t.records.Add(int64(n)) > int64(max) {
+		return core.Errorf(core.CodeRunLimit, "the run would make more than %d step and element records", max)
+	}
 	return nil
 }
 
@@ -140,6 +198,10 @@ func (t *turn) waitsOf(s core.StepRun) []waitRef {
 	add := func(r core.StepRun) {
 		switch {
 		case r.Status != core.StepWaiting:
+		case r.Reason == core.ReasonRetry:
+			if r.RetryAt != nil {
+				out = append(out, waitRef{retry: *r.RetryAt})
+			}
 		case r.Approval != "":
 			out = append(out, waitRef{approval: r.Approval})
 		case r.Reason == core.ReasonAdmissionDeferred && len(r.Receipts) > 0:
@@ -231,6 +293,24 @@ func (t *turn) loop(ctx context.Context) error {
 			case t.allTerminal():
 				return t.complete(ctx)
 			case t.hasWaiting():
+				if due, ok := t.nextRetry(); ok {
+					if !t.e.d.Clock.Now().Before(due) {
+						// A retry goes on from its record, so the records
+						// are read again: nothing is in flight here.
+						clear(t.waits)
+						if err := t.load(ctx); err != nil {
+							return err
+						}
+						first = true
+						continue
+					}
+					if !t.hasDecision() {
+						return t.yield(ctx, due)
+					}
+					if _, err := t.e.d.Jobs.Enqueue(ctx, core.AdvanceJob(t.run.Tenant, t.run.ID, &due)); err != nil {
+						return err //nolint:wrapcheck // port error passes through
+					}
+				}
 				if parked, err := t.park(ctx); err != nil || parked {
 					return err
 				}
@@ -247,6 +327,42 @@ func (t *turn) loop(ctx context.Context) error {
 		case <-ctx.Done():
 		}
 	}
+}
+
+// nextRetry is the earliest next attempt a waiting step is due for.
+func (t *turn) nextRetry() (due time.Time, ok bool) {
+	for _, refs := range t.waits {
+		for _, w := range refs {
+			if !w.retry.IsZero() && (!ok || w.retry.Before(due)) {
+				due, ok = w.retry, true
+			}
+		}
+	}
+	return due, ok
+}
+
+// hasDecision reports a step parked on a person or the admission backend.
+func (t *turn) hasDecision() bool {
+	for _, refs := range t.waits {
+		for _, w := range refs {
+			if w.retry.IsZero() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// yield ends the turn until the next retry is due, so the worker is free for
+// other runs: the run stays running and its job is queued for that time.
+func (t *turn) yield(ctx context.Context, due time.Time) error {
+	t.meter.Pause()
+	u := t.meter.Usage()
+	if _, err := t.e.d.Runs.UpdateRun(ctx, t.run.Tenant, t.run.ID, nil, core.RunPatch{Usage: &u}); err != nil {
+		return err //nolint:wrapcheck // port error passes through
+	}
+	_, err := t.e.d.Jobs.Enqueue(ctx, core.AdvanceJob(t.run.Tenant, t.run.ID, &due))
+	return err //nolint:wrapcheck // port error passes through
 }
 
 func (t *turn) shutdown(ctx context.Context) error {
@@ -291,6 +407,8 @@ func (t *turn) dispatch(ctx context.Context, checkWaiting bool) error {
 			case t.inflight[id] || st.Terminal():
 				continue
 			case st == core.StepWaiting:
+				// A step parked in this turn is looked at again only from a
+				// freshly read record.
 				if !checkWaiting || t.budgetHit() != nil {
 					continue
 				}
@@ -349,7 +467,14 @@ func (t *turn) resumable(ctx context.Context, id string) (bool, error) {
 	if len(refs) == 0 {
 		return true, nil
 	}
+	now := t.e.d.Clock.Now()
 	for _, w := range refs {
+		if !w.retry.IsZero() {
+			if !now.Before(w.retry) {
+				return true, nil
+			}
+			continue
+		}
 		if w.approval == "" {
 			t.probed[id] = true
 			return true, nil
@@ -373,7 +498,7 @@ func (t *turn) launch(sp *stepPlan) {
 	t.wg.Add(1)
 	go func() {
 		defer t.wg.Done()
-		t.done <- stepDone{id: id, res: u.runStep(t.stopCtx)}
+		t.done <- stepDone{id: id, res: u.guarded(func() stepResult { return u.runStep(t.stopCtx) })}
 	}()
 }
 
@@ -537,6 +662,14 @@ func (t *turn) cancelOpen(ctx context.Context, why core.StepReason) {
 			waiting = waiting || st == core.StepWaiting
 			t.settle(ctx, sp, core.StepCancelled, why, nil)
 		}
+		// Elements waiting for a retry never make it.
+		for _, el := range t.elems[sp.step.ID] {
+			if el.Status == core.StepWaiting && el.Reason == core.ReasonRetry {
+				now := t.e.d.Clock.Now()
+				el.Status, el.Reason, el.RetryAt, el.FinishedAt = core.StepCancelled, why, nil, &now
+				_ = t.e.d.Runs.PutStep(ctx, t.run.Tenant, el)
+			}
+		}
 	}
 	if waiting {
 		_ = t.e.d.ApprovalSvc.CancelRun(ctx, t.run.Tenant, t.run.ID)
@@ -587,7 +720,10 @@ func (t *turn) complete(ctx context.Context) error {
 		}
 		return t.finish(core.RunFailed, out, nil)
 	}
-	result, err := t.returns()
+	result, err := t.returns(ctx)
+	if err != nil && ctx.Err() != nil {
+		return t.shutdown(ctx)
+	}
 	if err != nil {
 		return t.finish(core.RunFailed, core.FailureOf(err), nil)
 	}
@@ -595,7 +731,7 @@ func (t *turn) complete(ctx context.Context) error {
 }
 
 // returns evaluates the flow's `returns` after the last step.
-func (t *turn) returns() (any, error) {
+func (t *turn) returns(ctx context.Context) (any, error) {
 	if len(t.p.returns) == 0 {
 		return nil, nil //nolint:nilnil // no returns: no result
 	}
@@ -607,9 +743,9 @@ func (t *turn) returns() (any, error) {
 	slices.Sort(keys)
 	out := map[string]any{}
 	for _, k := range keys {
-		v, err := t.p.returns[k].Render(act)
+		v, err := t.p.returns[k].RenderContext(ctx, act)
 		if err != nil {
-			return nil, core.Errorf(core.CodeEvalError, "returns.%s: %w", k, err)
+			return nil, core.CELFailure(core.CodeEvalError, fmt.Errorf("returns.%s: %w", k, err))
 		}
 		out[k] = v
 	}

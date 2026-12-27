@@ -49,7 +49,10 @@ type Jobs interface {
 	// is active (running now) the request may have been missed by its turn:
 	// the id is returned and one more job with the same payload is queued
 	// when it settles; any number of such requests make one rerun. A job
-	// that goes back to the queue for a retry needs no rerun. An empty Key
+	// that goes back to the queue for a retry needs no rerun. The rerun is
+	// due at the earliest time any of those requests asked for (none: at
+	// once), and a request for a run.advance job brings a pending one
+	// forward to its time. An empty Key
 	// never dedupes.
 	Enqueue(ctx context.Context, spec JobSpec) (JobID, error)
 	// Cancel cancels a job that has not finished. Cancelling a finished or
@@ -162,8 +165,11 @@ type RunLog interface {
 // StartRequest creates a run of a flow: a manual `flo run create`, a trigger
 // fire, a retry from the brief.
 type StartRequest struct {
-	Tenant TenantID
-	Flow   string
+	// AnyKind marks a request that named no trigger kind: a repeat is then
+	// not compared on it.
+	AnyKind bool
+	Tenant  TenantID
+	Flow    string
 	// Version pins a flow version (hash or document version). Empty starts
 	// the active version.
 	Version string

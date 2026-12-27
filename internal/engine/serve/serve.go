@@ -91,12 +91,24 @@ func (e *Engine) pollers() int {
 	return 4 // jobs.NewWorker's default
 }
 
+// tenantShare is Config.TenantShare, or its default for a service.
+func (e *Engine) tenantShare() int {
+	switch {
+	case e.Config.TenantShare > 0:
+		return e.Config.TenantShare
+	case e.Config.Platform == "":
+		return 0
+	}
+	return max(1, e.pollers()/4)
+}
+
 func (e *Engine) startup(ctx context.Context) error {
 	if _, err := e.Queue.ReleaseStaleClaims(ctx); err != nil {
 		return err //nolint:wrapcheck // *core.Error
 	}
 	if _, err := jobs.Reconcile(ctx, jobs.ReconcileDeps{
 		Tenants: e.Services.Tenants, Runs: e.Services.Runs, Jobs: e.Queue, Resumer: e.Services.Resumer, Approvals: e.Services.Approvals,
+		Starter: e.Services.Starter,
 	}); err != nil {
 		return err //nolint:wrapcheck // *core.Error
 	}

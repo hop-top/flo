@@ -47,6 +47,8 @@ type Config struct {
 	Admit func(tenant core.TenantID, f *spec.Flow) error
 	// Scope, when set, narrows the `config` namespace for a tenant.
 	Scope func(tenant core.TenantID, config map[string]any) (map[string]any, error)
+	// Limits, when set, bounds the runs of a tenant.
+	Limits func(tenant core.TenantID) (core.RunLimits, error)
 }
 
 const (
@@ -93,7 +95,8 @@ func (e *Executor) Advance(ctx context.Context, tenant core.TenantID, id core.Ru
 		return err //nolint:wrapcheck // port error passes through
 	}
 	if run.Status.Terminal() {
-		return nil
+		// The turn that ended it may have stopped before it freed its slot.
+		return e.d.Starter.Release(ctx, run) //nolint:wrapcheck // port error passes through
 	}
 	p, perr := e.loadPlan(ctx, run)
 	t := e.newTurn(ctx, run, p)

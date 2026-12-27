@@ -68,6 +68,9 @@ CREATE TABLE IF NOT EXISTS flo_job_keys (
 CREATE INDEX IF NOT EXISTS flo_job_keys_job ON flo_job_keys (job_id);
 `
 
+// rerunSchema adds when a flagged rerun is due.
+const rerunSchema = `ALTER TABLE flo_job_keys ADD COLUMN rerun_at INTEGER NOT NULL DEFAULT 0;`
+
 // Open opens (creating) the jobs database at path.
 func Open(path string, opts Options) (*Queue, error) {
 	if opts.Clock == nil {
@@ -94,9 +97,9 @@ func Open(path string, opts Options) (*Queue, error) {
 }
 
 func (q *Queue) migrate() error {
-	err := sqldb.Migrate(q.db, "flo_jobs_migrations", map[int]string{1: keySchema})
+	err := sqldb.Migrate(q.db, "flo_jobs_migrations", map[int]string{1: keySchema, 2: rerunSchema})
 	if err != nil {
-		err = sqldb.Migrate(q.db, "flo_jobs_migrations", map[int]string{1: keySchema})
+		err = sqldb.Migrate(q.db, "flo_jobs_migrations", map[int]string{1: keySchema, 2: rerunSchema})
 	}
 	if err != nil {
 		return fmt.Errorf("jobs migrate: %w", err)
@@ -200,23 +203,26 @@ func (q *Queue) reserve(ctx context.Context, spec core.JobSpec) (owner bool, exi
 	}
 	switch {
 	case id != "":
-		j, gerr := q.eng.Get(ctx, id)
-		if gerr == nil && j.Status == job.StatusActive {
-			// Running now: what the caller wants done may have been missed by
-			// this turn, so ask for another once it settles (see afterSettle).
-			// Re-read after flagging: a job that settled in between has already
-			// looked at the flag, so this enqueue must make the new job itself.
-			if _, err = tx.ExecContext(ctx, `UPDATE flo_job_keys SET rerun = 1 WHERE type = ? AND tenant = ? AND key = ?`, typ, ten, spec.Key); err != nil {
-				return false, "", internal(err)
-			}
-			j, gerr = q.eng.Get(ctx, id)
-		}
-		if gerr == nil && unfinished(j.Status) {
-			return false, core.JobID(id), internal(tx.Commit())
-		}
-		if gerr != nil && !errors.Is(gerr, domain.ErrNotFound) {
-			err = gerr
+		// Read in this transaction, never through kit's engine: it has one
+		// connection, which may be waiting for the write lock held here.
+		var status string
+		switch err = tx.QueryRowContext(ctx, `SELECT status FROM jobs WHERE id = ?`, id).Scan(&status); {
+		case errors.Is(err, sql.ErrNoRows):
+		case err != nil:
 			return false, "", internal(err)
+		case job.Status(status) == job.StatusActive:
+			// Running now: what the caller wants done may have been missed by
+			// this turn, so ask for another once it settles (see
+			// afterSettle). It cannot settle before this commits.
+			if err = flagRerun(ctx, tx, typ, ten, spec.Key, spec); err != nil {
+				return false, "", err
+			}
+			return false, core.JobID(id), internal(tx.Commit())
+		case job.Status(status) == job.StatusPending:
+			if err = q.bringForward(ctx, tx, id, spec); err != nil {
+				return false, "", err
+			}
+			return false, core.JobID(id), internal(tx.Commit())
 		}
 	case time.Duration(now-at) < reservationStale:
 		return false, "", internal(tx.Commit()) // someone else is enqueuing it
@@ -233,7 +239,7 @@ func (q *Queue) insert(ctx context.Context, spec core.JobSpec) (core.JobID, erro
 		max = DefaultMaxAttempts
 	}
 	o := job.EnqueueOpts{
-		Queue: QueueName, Type: string(spec.Type), MaxAttempts: max, ClaimTTL: q.opts.ClaimTTL, Backoff: q.opts.Backoff,
+		Queue: queueOf(spec.Tenant), Type: string(spec.Type), MaxAttempts: max, ClaimTTL: q.opts.ClaimTTL, Backoff: q.opts.Backoff,
 		ScheduledAt: spec.At, Metadata: map[string]any{"tenant": string(spec.Tenant), "key": spec.Key},
 	}
 	if spec.Payload != nil {
@@ -356,7 +362,7 @@ func (q *Queue) List(ctx context.Context, f core.JobFilter) ([]core.JobInfo, err
 		}
 	}
 	for _, st := range statuses {
-		js, err := q.eng.List(ctx, job.JobQuery{Queue: QueueName, Type: string(f.Type), Status: st})
+		js, err := q.eng.List(ctx, job.JobQuery{Type: string(f.Type), Status: st})
 		if err != nil {
 			return nil, internal(err)
 		}
@@ -385,8 +391,9 @@ func (q *Queue) afterSettle(ctx context.Context, j *job.Job) {
 		return
 	}
 	var rerun int
-	err := q.db.QueryRowContext(ctx, `SELECT rerun FROM flo_job_keys WHERE type = ? AND tenant = ? AND key = ? AND job_id = ?`,
-		j.Type, ten, key, j.ID).Scan(&rerun)
+	var at int64
+	err := q.db.QueryRowContext(ctx, `SELECT rerun, rerun_at FROM flo_job_keys WHERE type = ? AND tenant = ? AND key = ? AND job_id = ?`,
+		j.Type, ten, key, j.ID).Scan(&rerun, &at)
 	if err != nil || rerun == 0 {
 		return
 	}
@@ -398,6 +405,10 @@ func (q *Queue) afterSettle(ctx context.Context, j *job.Job) {
 	spec := core.JobSpec{Type: core.JobType(j.Type), Tenant: core.TenantID(ten), Key: key, MaxAttempts: j.MaxAttempts}
 	if j.Payload != nil {
 		spec.Payload = j.Payload
+	}
+	if at != 0 {
+		due := time.Unix(0, at).UTC()
+		spec.At = &due
 	}
 	_, _ = q.Enqueue(ctx, spec) // reserve sees the finished job and takes the key over, clearing the flag
 }
