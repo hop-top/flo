@@ -68,6 +68,7 @@ info:
     | Step and element records of one run | 200 | `run_limit` |
     | Data one run keeps: step inputs, outputs, raw responses, element items, returns, state writes and its state snapshot | 32 MiB | `run_limit` |
     | Returns of one version | 50 | `flow_restricted` |
+    | Returns of one run, together | 4 MiB | `run_limit` |
     | State keys of one version | 50 | `flow_restricted` |
     | State keys of one flow, over all runs and versions | 100 | `state_too_large` |
     | State of one flow, over all runs and versions | 4 MiB | `state_too_large` |
