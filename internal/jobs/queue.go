@@ -29,6 +29,8 @@ const (
 	// DefaultClaimTTL is how long a claim lives without a heartbeat.
 	DefaultClaimTTL = 5 * time.Minute
 
+	secureDelete = "_pragma=secure_delete%281%29"
+
 	reservationStale = 30 * time.Second
 	reserveRetry     = 5 * time.Millisecond
 )
@@ -79,11 +81,14 @@ func Open(path string, opts Options) (*Queue, error) {
 	if opts.ClaimTTL <= 0 {
 		opts.ClaimTTL = DefaultClaimTTL
 	}
-	eng, err := durabletask.New(path, job.WithNowFunc(opts.Clock.Now))
+	// secure_delete zeroes what is deleted or rewritten, on every connection
+	// that writes: a purged tenant leaves nothing behind without the file
+	// being rewritten whole.
+	eng, err := durabletask.New(path+"?"+secureDelete, job.WithNowFunc(opts.Clock.Now))
 	if err != nil {
 		return nil, core.Wrap(core.CodeInternal, err)
 	}
-	db, err := sqlite.OpenDB(path, 0, opts.NoSync)
+	db, err := sqlite.OpenDB(path, 0, opts.NoSync, "secure_delete(1)")
 	if err != nil {
 		_ = eng.Close()
 		return nil, core.Wrap(core.CodeInternal, err)
