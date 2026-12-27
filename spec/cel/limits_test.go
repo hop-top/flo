@@ -220,3 +220,28 @@ func TestConstantExpressionsAreCheckedBeforeARun(t *testing.T) {
 		t.Errorf("ordinary: %v", err)
 	}
 }
+
+// A conversion reads its whole text, so it costs by its length: repeating one
+// over a long text passes the limit instead of running on.
+func TestConversionsAreCharged(t *testing.T) {
+	// A var the checker knows to be a string: CEL prices its conversion as
+	// one unit.
+	env, err := cel.EnvForFlow(&spec.Flow{Vars: map[string]spec.VarDef{"s": {Type: "string"}}},
+		cel.WithLimits(cel.Limits{Cost: 1_000_000, PriceConversions: true}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	act := cel.BindVars(cel.Activation{}, map[string]any{"s": strings.Repeat("0", 1<<20) + "1"})
+	for _, conv := range []string{"int", "uint", "double"} {
+		term := conv + "(s) == " + conv + "(s)"
+		x, err := env.Compile(strings.TrimSuffix(strings.Repeat(term+" && false || ", 8), " && false || "))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = x.Eval(act)
+		var ce *cel.Error
+		if !errors.As(err, &ce) || ce.Code != cel.CodeLimit {
+			t.Errorf("%s: %v", conv, err)
+		}
+	}
+}

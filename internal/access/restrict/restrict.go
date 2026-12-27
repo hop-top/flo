@@ -7,7 +7,6 @@
 package restrict
 
 import (
-	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -77,14 +76,17 @@ const (
 	// state of one flow, over all its runs and versions.
 	MaxFlowStateKeys  = 100
 	MaxFlowStateBytes = 4 << 20
-	// MaxDocumentBytes is the largest flow document.
+	// MaxDocumentBytes is the largest template.
 	MaxDocumentBytes = 256 << 10
 	// MaxParallel is how many attempts of one run are in flight.
 	MaxParallel = 4
-	// MaxFlows is how many flows a tenant holds, MaxVersions how many
-	// versions of each.
-	MaxFlows    = 100
-	MaxVersions = 20
+	// MinScheduleInterval is the closest two fires of a template's schedule
+	// may be, and MaxTriggers how many triggers it declares.
+	MinScheduleInterval = 15 * time.Minute
+	MaxTriggers         = 5
+	// MaxDryCost is the CEL cost one expression may spend when a template is
+	// read, its vars as large as it lets them be.
+	MaxDryCost = 100_000
 	// MaxFires is how many trigger fires a tenant keeps, and MaxEngineLog the
 	// size its trigger event log is kept under.
 	MaxFires     = 1000
@@ -94,19 +96,18 @@ const (
 // Limits are the run limits of a service tenant.
 func (p Policy) Limits() core.RunLimits {
 	return core.RunLimits{
-		Expr:        cel.Limits{Cost: MaxExprCost, ValueBytes: MaxValueBytes, AllowList: true},
+		Expr:        cel.Limits{Cost: MaxExprCost, ValueBytes: MaxValueBytes, PriceConversions: true},
 		MaxAttempts: MaxAttempts, MaxBackoff: MaxBackoff, MaxStepTimeout: MaxStepTimeout,
 		MaxItems: MaxItems, MaxRecords: MaxSteps, MaxRunBytes: MaxRunBytes,
 		MaxStateKeys: MaxFlowStateKeys, MaxStateBytes: MaxFlowStateBytes,
 		MaxResultBytes: MaxResultBytes,
-		MaxParallel:    MaxParallel, YieldRetries: true,
+		MaxParallel:    MaxParallel, YieldRetries: true, PinVersion: true,
 	}
 }
 
-// Document lists what must be refused before a flow is expanded, validated or
-// any of its expressions type-checked, because doing so would already act on
-// it: an include, which reads a file of the server, repeats that unroll
-// without bound, and expressions outside the allow-list.
+// Document lists what must be refused before a flow is expanded or validated,
+// because doing so would already act on it: an include, which reads a file of
+// the server, and repeats that unroll without bound.
 func (p Policy) Document(f *spec.Flow) []Violation {
 	var out []Violation
 	var count func([]spec.Step) int
@@ -136,33 +137,7 @@ func (p Policy) Document(f *spec.Flow) []Violation {
 	if len(out) > 0 {
 		return out
 	}
-	if out = p.counts(f, f.Steps); len(out) > 0 {
-		return out
-	}
-	return p.forms(f, f.Steps)
-}
-
-// forms are the expressions the allow-list refuses.
-func (p Policy) forms(f *spec.Flow, steps []spec.Step) []Violation {
-	err := cel.CheckForms(f, steps, p.Limits().Expr)
-	if err == nil {
-		return nil
-	}
-	var found cel.Errors
-	if !errors.As(err, &found) {
-		return []Violation{{Message: err.Error(), Invalid: true}}
-	}
-	out := make([]Violation, 0, len(found))
-	for _, e := range found {
-		v := Violation{Step: e.Step, Field: e.Field, Message: e.Msg}
-		if e.Code == cel.CodeForm {
-			v.Code = core.CodeExpressionForm
-		} else {
-			v.Invalid = true
-		}
-		out = append(out, v)
-	}
-	return out
+	return p.counts(f, f.Steps)
 }
 
 // counts bounds the returns and state keys of a flow.
@@ -283,8 +258,7 @@ func (p Policy) Flow(f *spec.Flow, steps []spec.Step, resolve Resolve) []Violati
 	// The expanded steps: what unrolling wrote is held to the same rules.
 	expanded := *f
 	expanded.Steps = steps
-	out = append(out, p.counts(&expanded, steps)...)
-	return append(out, p.forms(&expanded, steps)...)
+	return append(out, p.counts(&expanded, steps)...)
 }
 
 func message(err error) string {

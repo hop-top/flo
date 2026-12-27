@@ -1,10 +1,8 @@
 package api
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"net/http"
 	"slices"
 	"strconv"
@@ -12,7 +10,6 @@ import (
 	"time"
 
 	"hop.top/flo/internal/core"
-	"hop.top/flo/spec"
 	specrun "hop.top/flo/spec/run"
 )
 
@@ -112,8 +109,7 @@ type stepView struct {
 }
 
 type startBody struct {
-	IdemKey string                     `json:"idempotency_key"`
-	Vars    map[string]json.RawMessage `json:"vars"`
+	IdemKey string `json:"idempotency_key"`
 	Trigger struct {
 		Kind    string         `json:"kind"`
 		EventID string         `json:"event_id"`
@@ -145,10 +141,6 @@ func (s *Server) startRun(ctx context.Context, r *http.Request, t core.TenantID)
 		return 0, nil, core.New(core.CodeUsage, "trigger.kind: want manual or event")
 	}
 	name := r.PathValue("flow")
-	vars, bound, err := s.bindVars(ctx, t, name, in)
-	if err != nil {
-		return 0, nil, err
-	}
 	payload := in.Trigger.Payload
 	if payload != nil {
 		v, err := core.NormalizeJSON(payload)
@@ -158,7 +150,7 @@ func (s *Server) startRun(ctx context.Context, r *http.Request, t core.TenantID)
 		payload, _ = v.(map[string]any)
 	}
 	res, err := s.eng.Services.Starter.Start(ctx, core.StartRequest{
-		Tenant: t, Flow: name, Expect: bound, Vars: vars, IdemKey: in.IdemKey, StrictKey: true, StartedBy: s.eng.Config.Engine, AnyKind: anyKind,
+		Tenant: t, Flow: name, IdemKey: in.IdemKey, StrictKey: true, StartedBy: s.eng.Config.Engine, AnyKind: anyKind,
 		Trigger: core.TriggerInfo{Kind: kind, EventID: in.Trigger.EventID, Payload: payload},
 	})
 	if err != nil {
@@ -174,53 +166,6 @@ func (s *Server) startRun(ctx context.Context, r *http.Request, t core.TenantID)
 		status = http.StatusCreated
 	}
 	return status, out, nil
-}
-
-// bindVars types the vars by the version the run has, or will have: the run
-// the key already made, else the active one. Without either it binds nothing
-// and the start says why.
-func (s *Server) bindVars(ctx context.Context, t core.TenantID, name string, in startBody) (vars map[string]any, hash string, err error) {
-	var v core.FlowVersion
-	run, ok, err := s.eng.Services.Runs.LookupIdem(ctx, t, name, in.IdemKey)
-	if err != nil {
-		return nil, "", err //nolint:wrapcheck // *core.Error
-	}
-	if ok {
-		v, err = s.eng.Services.Flows.GetVersion(ctx, t, name, run.Flow.Hash)
-	} else {
-		v, err = s.eng.Services.Flows.Active(ctx, t, name)
-	}
-	// The flow of a run on record may have been deleted since: the key alone
-	// still finds its run.
-	if ok && len(in.Vars) == 0 && core.IsCode(err, core.CodeFlowNotFound) {
-		return nil, "", nil
-	}
-	if err != nil {
-		return nil, "", err //nolint:wrapcheck // *core.Error
-	}
-	f, err := spec.ParseFlow(bytes.NewReader(v.Source), v.Name+".yaml")
-	if err != nil {
-		return nil, "", core.Wrap(core.CodeInvalidFlow, err)
-	}
-	text := make(map[string]string, len(in.Vars))
-	for k, raw := range in.Vars {
-		var str string
-		if json.Unmarshal(raw, &str) == nil {
-			text[k] = str
-		} else {
-			text[k] = string(raw)
-		}
-	}
-	if ok {
-		// A repeat is compared on what it gives: nothing is filled in.
-		vars, err = specrun.CoerceGiven(f, text)
-	} else {
-		vars, err = specrun.ResolveVars(f, text)
-	}
-	if err != nil {
-		return nil, "", core.Wrap(core.CodeInvalidVar, err)
-	}
-	return vars, v.Hash, nil
 }
 
 func encodeCursor(seq int64) *string {

@@ -24,6 +24,15 @@ func purgeEngine(t *testing.T) *Engine {
 	if err := os.CopyFS(filepath.Join(root, "packs", "platform"), os.DirFS(filepath.Join("..", "..", "..", "testdata", "packs", "platform"))); err != nil {
 		t.Fatal(err)
 	}
+	templates := filepath.Join(root, "packs", "platform", TemplatesDir)
+	if err := os.MkdirAll(templates, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{"f.yaml": kept, "s.yaml": scheduled, "v.yaml": valued} {
+		if err := os.WriteFile(filepath.Join(templates, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	e, err := Open(context.Background(), Config{Root: root, NoSync: true, Platform: "platform", ActivationGate: GateValidated})
 	if err != nil {
 		t.Fatal(err)
@@ -42,7 +51,7 @@ func install(t *testing.T, e *Engine) core.RunID {
 	if err := e.SetSecret(ctx, "acme", "brand_key", []byte("k")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.Flows.Apply(ctx, "acme", e.Config.Engine, Source{File: "flow.yaml", Data: []byte(kept)}); err != nil {
+	if _, err := e.ApplyTemplate(ctx, "acme", "f", "1.0.0", nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.Flows.SetState(ctx, "acme", e.Config.Engine, "f", "", core.FlowActive); err != nil {
@@ -268,10 +277,133 @@ func testKeeper(t *testing.T) *secretlocal.Keeper {
 func TestRunOfARemovedVersionIsRefused(t *testing.T) {
 	e := purgeEngine(t)
 	install(t, e)
-	_, _, err := e.Services.Runs.CreateRun(context.Background(), core.NewRun{
-		ID: core.NewRunID(core.SystemIDs{}), Tenant: "acme", Flow: core.FlowRef{Name: "f", Hash: "gone"}, PinnedVersion: true,
+	ctx := context.Background()
+	// The flow is deleted while a start is between reading its version and
+	// storing the run.
+	starter := core.NewStarter(core.StarterDeps{
+		Clock: e.Config.Clock, IDs: core.SystemIDs{}, Flows: e.Store.Flows, Runs: e.Store.Runs, Groups: e.Store.Groups,
+		Jobs: e.Queue, RunLog: e.RunLog, Limits: e.Limits,
+		Admit: func(tenant core.TenantID, v core.FlowVersion) (map[string]any, error) {
+			if _, err := e.Flows.SetState(ctx, tenant, e.Config.Engine, v.Name, "", core.FlowPaused); err != nil {
+				t.Fatal(err)
+			}
+			runs, err := e.Services.Runs.ListRuns(ctx, tenant, core.RunFilter{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range runs {
+				if _, err := e.Services.State.FinishRun(ctx, tenant, r.ID, core.RunFinish{Status: core.RunCancelled, At: e.Config.Clock.Now()}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := e.Flows.Delete(ctx, tenant, v.Name); err != nil {
+				t.Fatal(err)
+			}
+			return e.admit(tenant, v)
+		},
 	})
+	_, err := starter.Start(ctx, core.StartRequest{Tenant: "acme", Flow: "f", StartedBy: e.Config.Engine})
 	if !core.IsCode(err, core.CodeFlowVersionConflict) {
-		t.Errorf("create: %v", err)
+		t.Errorf("start: %v", err)
+	}
+}
+
+// Work that was waiting at the gate while a purge began is for the tenant the
+// purge removes: it is not let through.
+func TestWorkThatWaitedOutAPurgeIsRefused(t *testing.T) {
+	var g gates
+	g.mu.Lock()
+	x := g.of("acme")
+	g.mu.Unlock()
+	x.work.Lock() // as a writer at the gate: the work waits
+	got := make(chan error, 1)
+	go func() {
+		_, release, err := g.use(context.Background(), "acme")
+		if err == nil {
+			release()
+		}
+		got <- err
+	}()
+	time.Sleep(100 * time.Millisecond) // it has looked at the tenant's life and waits
+	g.mu.Lock()
+	x.end()
+	x.life, x.end = context.WithCancel(context.Background())
+	g.mu.Unlock()
+	x.work.Unlock()
+	if err := <-got; !core.IsCode(err, core.CodeTenantNotFound) {
+		t.Fatalf("use = %v", err)
+	}
+}
+
+const scheduled = "flow: s\nversion: 1.0.0\non:\n  - schedule: {rrule: \"FREQ=DAILY\"}\nsteps:\n  - id: a\n    uses: platform/notify@1\n    with: { lead: l1 }\n"
+
+// noQueue fails to queue anything.
+type noQueue struct{ core.Jobs }
+
+func (noQueue) Enqueue(context.Context, core.JobSpec) (core.JobID, error) {
+	return "", core.New(core.CodeInternal, "the queue is down")
+}
+
+// A version does not stay active when its fires cannot be queued.
+func TestActivateDoesNotStayWithoutItsSchedule(t *testing.T) {
+	e := purgeEngine(t)
+	ctx := context.Background()
+	if _, err := e.ProvisionTenant(ctx, "acme"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ApplyTemplate(ctx, "acme", "s", "1.0.0", nil); err != nil {
+		t.Fatal(err)
+	}
+	queue := e.Scheduler.Jobs
+	e.Scheduler.Jobs = noQueue{queue}
+	if _, err := e.Flows.SetState(ctx, "acme", e.Config.Engine, "s", "", core.FlowActive); err == nil {
+		t.Fatal("activated without a schedule")
+	}
+	if v, err := e.Services.Flows.Active(ctx, "acme", "s"); !core.IsCode(err, core.CodeFlowNotActive) {
+		t.Fatalf("active: %+v %v", v.State, err)
+	}
+	e.Scheduler.Jobs = queue
+	if _, err := e.Flows.SetState(ctx, "acme", e.Config.Engine, "s", "", core.FlowActive); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const valued = "flow: v\nversion: 1.0.0\nx-values: { who: { max_length: 8 } }\nvars: { who: { type: string, default: ann } }\nsteps:\n  - id: a\n    uses: platform/notify@1\n    with: { lead: \"{{ vars.who }}\" }\n"
+
+// A service tenant's run has the values its template was applied with, also
+// when the operator's own commands, which fill in a flow's defaults, start or
+// test it. Vars the operator chooses are refused.
+func TestOperatorStartsAServiceFlowWithItsValues(t *testing.T) {
+	e := purgeEngine(t)
+	ctx := context.Background()
+	if _, err := e.ProvisionTenant(ctx, "acme"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.SetSecret(ctx, "acme", "brand_key", []byte("k")); err != nil {
+		t.Fatal(err)
+	}
+	applied, err := e.ApplyTemplate(ctx, "acme", "v", "1.0.0", map[string]any{"who": "bob"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := core.StartRequest{
+		Tenant: "acme", Flow: "v", Version: applied.Version.Hash, StartedBy: e.Config.Engine,
+		Vars: map[string]any{"who": "ann"}, // the default, filled in
+	}
+	res, err := e.Services.Starter.Start(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Run.Vars["who"] != "bob" {
+		t.Fatalf("vars = %v", res.Run.Vars)
+	}
+	req.VarsChosen = true
+	if _, err := e.Services.Starter.Start(ctx, req); !core.IsCode(err, core.CodeInvalidVar) {
+		t.Fatalf("chosen vars: %v", err)
+	}
+	// its test runs with them too
+	got, err := e.TestFlow(ctx, "acme", TestRequest{Flow: "v", Ref: applied.Version.Hash, Caller: e.Config.Engine})
+	if err != nil {
+		t.Fatalf("flow test: %+v %v", got, err)
 	}
 }

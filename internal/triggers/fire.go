@@ -97,7 +97,10 @@ func (s *Scheduler) start(ctx context.Context, rec core.TriggerRecord, req core.
 	// An expression that cannot be evaluated for this fire will not be on a
 	// retry either.
 	if code := core.CodeOf(err); code == core.CodeFlowNotActive || code == core.CodeFlowNotFound ||
-		code == core.CodeEvalError || code == core.CodeUnresolvedRef || code == core.CodeExpressionLimit {
+		code == core.CodeEvalError || code == core.CodeUnresolvedRef || code == core.CodeExpressionLimit ||
+		// A service tenant's limits, and a template no longer installed: the
+		// next occurrence is looked at afresh.
+		code == core.CodeFlowRestricted || code == core.CodeInvalidVar || code == core.CodeStartRate || code == core.CodeStorageQuota {
 		var ce *core.Error
 		_ = errors.As(err, &ce)
 		s.record(ctx, rec, core.Fire{Key: key, At: at, Outcome: core.FireSkipped, Reason: string(ce.Code)},

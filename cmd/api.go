@@ -39,6 +39,11 @@ const (
 	configAPIListen     = "api.listen"
 	configAPIPack       = "api.pack"
 	configShareDataRoot = "api.share_data_root"
+	// What one service tenant may use: bytes on disk, runs started in an
+	// hour and at once. Unset takes the default, 0 sets no limit.
+	configStorageQuota = "api.storage_quota"
+	configStartRate    = "api.start_rate"
+	configStartBurst   = "api.start_burst"
 	// EnvSecretsKey holds the key that encrypts service tenants' secrets at
 	// rest: a PEM PKCS #8 Ed25519 private key. Read from the environment only.
 	EnvSecretsKey = "FLO_SECRETS_KEY" //nolint:gosec // the name of a variable
@@ -70,6 +75,9 @@ func apiServeCmd(root *kitcli.Root, eng EngineFunc) *cobra.Command {
 		Long: "Run the engine with the HTTP API of docs/spec/service-api.yaml until SIGINT or SIGTERM. " +
 			"It takes the place of `flo engine serve`: one of the two serves a data root. " +
 			"Its data root is its own: it refuses one holding tenants made otherwise unless api.share_data_root is true. " +
+			"A service tenant's flows are the templates in the pack's templates/ directory, read at start; an " +
+			"unreasonable one stops the service. A tenant keeps at most api.storage_quota bytes (2 GiB) and starts " +
+			"at most api.start_rate runs an hour (600), api.start_burst at once (100). " +
 			"With FLO_SECRETS_KEY (a PEM Ed25519 private key) the tenants' secrets are encrypted at rest. " +
 			"Set api.pack (FLO_API_PACK) to the installed pack holding the platform's actions, and the " +
 			"service token (at least 32 characters) in FLO_API_TOKEN or in <data root>/secrets/" + apiTokenKey + ". " +

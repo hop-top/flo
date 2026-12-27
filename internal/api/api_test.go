@@ -36,7 +36,7 @@ func routes(tenant, flow, run string) []struct {
 		{"DELETE", b, nil},
 		{"PUT", b + "/secrets/brand_key", map[string]any{"value": "x"}},
 		{"DELETE", b + "/secrets/brand_key", nil},
-		{"POST", b + "/flows", map[string]any{"document": welcome}},
+		{"POST", b + "/flows", use("welcome", nil)},
 		{"GET", b + "/flows", nil},
 		{"POST", b + "/flows/" + flow + "/activate", nil},
 		{"POST", b + "/flows/" + flow + "/pause", nil},
@@ -84,18 +84,19 @@ func TestEveryRouteNeedsTheToken(t *testing.T) {
 
 func TestLifecycle(t *testing.T) {
 	r := newRig(t)
+	r.template(welcome)
 	made := r.want(201, "PUT", "/v1/tenants/acme", nil)
 	if got := made.list("capabilities"); len(got) != 2 || got[0] != "lead.read" || got[1] != "notify.write" {
 		t.Fatalf("capabilities = %v", got)
 	}
 	r.want(200, "PUT", "/v1/tenants/acme", nil)
 	r.want(204, "PUT", "/v1/tenants/acme/secrets/brand_key", map[string]any{"value": "acme-secret-value"})
-	applied := r.want(201, "POST", "/v1/tenants/acme/flows", map[string]any{"document": welcome})
+	applied := r.want(201, "POST", "/v1/tenants/acme/flows", use("welcome", nil))
 	hash := applied.str("version", "hash")
 	if applied.str("version", "state") != "draft" || len(hash) != 64 {
 		t.Fatalf("applied = %s", applied.Raw)
 	}
-	r.want(200, "POST", "/v1/tenants/acme/flows", map[string]any{"document": welcome})
+	r.want(200, "POST", "/v1/tenants/acme/flows", use("welcome", nil))
 	r.want(409, "POST", "/v1/tenants/acme/flows/welcome/runs", start("e1", "l1"))
 
 	set := r.want(200, "POST", "/v1/tenants/acme/flows/welcome/activate", map[string]any{"version": hash})
@@ -179,7 +180,7 @@ func TestTenantsDoNotSeeEachOther(t *testing.T) {
 	// the same flow, key and event in the other tenant is its own run, sent
 	// with its own secret
 	r.want(204, "PUT", "/v1/tenants/globex/secrets/brand_key", map[string]any{"value": "key-of-globex"})
-	r.want(201, "POST", "/v1/tenants/globex/flows", map[string]any{"document": welcome})
+	r.want(201, "POST", "/v1/tenants/globex/flows", use("welcome", nil))
 	r.want(200, "POST", "/v1/tenants/globex/flows/welcome/activate", nil)
 	other := r.want(201, "POST", "/v1/tenants/globex/flows/welcome/runs", start("e1", "l1")).str("run", "id")
 	if other == run {
@@ -421,11 +422,12 @@ func TestBoundedInput(t *testing.T) {
 		body, ct, code string
 		status         int
 	}{
-		"too large":     {`{"document":"` + strings.Repeat("a", api.MaxBody) + `"}`, "application/json", "body_too_large", 413},
-		"long document": {`{"document":"` + strings.Repeat("a", 300<<10) + `"}`, "application/json", "usage", 400},
-		"unknown field": {`{"document":"x","bundle":"/etc"}`, "application/json", "usage", 400},
-		"two values":    {`{"document":"x"}{}`, "application/json", "usage", 400},
-		"not json":      {`document: x`, "application/yaml", "unsupported_media_type", 415},
+		"too large":     {`{"template":"` + strings.Repeat("a", api.MaxBody) + `"}`, "application/json", "body_too_large", 413},
+		"long name":     {`{"template":"` + strings.Repeat("a", 300) + `","version":"1"}`, "application/json", "usage", 400},
+		"long version":  {`{"template":"a","version":"` + strings.Repeat("1", 65) + `"}`, "application/json", "usage", 400},
+		"unknown field": {`{"template":"a","version":"1","bundle":"/etc"}`, "application/json", "usage", 400},
+		"two values":    {`{"template":"a","version":"1"}{}`, "application/json", "usage", 400},
+		"not json":      {`template: x`, "application/yaml", "unsupported_media_type", 415},
 		"no body":       {``, "application/json", "usage", 400},
 	} {
 		x := r.raw("POST", "/v1/tenants/acme/flows", auth, c.ct, c.body)
@@ -458,9 +460,11 @@ func TestListenAddress(t *testing.T) {
 // active version's triggers and leave it active.
 func TestPauseOfAnotherVersion(t *testing.T) {
 	r := newRig(t)
+	next := strings.Replace(welcome, "1.0.0", "1.1.0", 1)
+	r.template(next)
 	r.install("acme", welcome)
 	old := r.want(200, "GET", "/v1/tenants/acme/flows", nil).str("flows", 0, "live", "hash")
-	r.want(201, "POST", "/v1/tenants/acme/flows", map[string]any{"document": strings.Replace(welcome, "1.0.0", "1.1.0", 1)})
+	r.apply("acme", 201, next)
 	r.want(200, "POST", "/v1/tenants/acme/flows/welcome/activate", map[string]any{"version": "1.1.0"})
 	x := r.want(409, "POST", "/v1/tenants/acme/flows/welcome/pause", map[string]any{"version": old})
 	if x.code() != "flow_version_conflict" {
@@ -515,21 +519,5 @@ func TestLargeIntegersKeepTheirDigits(t *testing.T) {
 	}
 	if got := fmt.Sprint(run.Trigger.Payload["n"]); got != "9007199254740993" {
 		t.Fatalf("stored %s", got)
-	}
-}
-
-// A version that no longer validates answers 422 with its findings.
-func TestActivateInvalidVersion(t *testing.T) {
-	r := newRig(t)
-	r.want(201, "PUT", "/v1/tenants/acme", nil)
-	src := "flow: gone\nversion: 1.0.0\nsteps:\n  - id: a\n    uses: platform/removed@1\n"
-	if _, _, err := r.eng.Services.Flows.PutVersion(t.Context(), core.NewFlowVersion{
-		Tenant: "acme", Name: "gone", Version: "1.0.0", Hash: strings.Repeat("a", 64), Source: []byte(src),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	x := r.want(422, "POST", "/v1/tenants/acme/flows/gone/activate", nil)
-	if len(x.list("error", "issues")) == 0 {
-		t.Fatalf("no findings: %s", x.Raw)
 	}
 }

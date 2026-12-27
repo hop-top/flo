@@ -81,6 +81,11 @@ type Engine struct {
 	provision      sync.Mutex
 	purge          sync.Mutex // one purge at a time: each reads what the last left
 	ready          atomic.Bool
+	health         health
+	meter          meter
+	// catalogs are the templates read, by pack.
+	catalogMu sync.Mutex
+	catalogs  map[string]catalog
 	// hold, set by tests only, is called between the awaits of a purge.
 	hold func(point string, t core.TenantID)
 }
@@ -128,6 +133,10 @@ func (e *Engine) open(ctx context.Context) error {
 	})
 	if err := e.wire(); err != nil {
 		return err
+	}
+	if cfg.Platform != "" {
+		// Read once, at start; CheckPlatform and Serve report what is wrong.
+		_, _ = e.Templates(cfg.Platform)
 	}
 	return e.seed(ctx)
 }
@@ -229,11 +238,11 @@ func (e *Engine) wire() error {
 	dispatcher := humanDispatcher{dispatch.New(e.dispDeps)}
 	starter := core.NewStarter(core.StarterDeps{
 		Clock: cfg.Clock, IDs: ids, Flows: st.Flows, Runs: st.Runs, Groups: st.Groups, Jobs: e.Queue, RunLog: e.RunLog,
-		Limits: e.Limits, Admit: e.admitDocument,
+		Limits: e.Limits, Admit: e.admit, Meter: e.meterStart,
 	})
 	e.Scheduler = triggers.New(triggers.Deps{
 		Clock: cfg.Clock, IDs: ids, Tenants: st.Tenants, Flows: st.Flows, Triggers: st.Triggers, Jobs: e.Queue,
-		Starter: starter, RunLog: e.RunLog, StartedBy: cfg.Engine,
+		Starter: starter, RunLog: e.RunLog, StartedBy: cfg.Engine, Admit: e.admit,
 	})
 	e.Calendar = calendar.NewSyncer(calendar.Deps{
 		Clock: cfg.Clock, Tenants: st.Tenants, Triggers: st.Triggers, Jobs: e.Queue, Plugins: e.Nodes.Plugins,
@@ -263,7 +272,7 @@ func (e *Engine) wire() error {
 		Commands: commands, Checker: recordingChecker{e: e, inner: eva.New(httpc)}, Secrets: e.secretLog,
 		Grants: e.Grants, ApprovalSvc: e.Approvals, Admission: adm, Gate: activation, Tasks: tasks, Trust: trust,
 	}
-	e.Executor = run.New(e.Services, run.Config{MaxParallel: cfg.MaxParallel, Config: cfg.ExprConfig, Admit: e.admitDocument, Scope: e.scopeConfig, Check: e.checkPlan, Limits: e.Limits})
+	e.Executor = run.New(e.Services, run.Config{MaxParallel: cfg.MaxParallel, Config: cfg.ExprConfig, Admit: e.admit, Scope: e.scopeConfig, Limits: e.Limits})
 	worker := gatedWorker{JobWorker: e.Worker, e: e}
 	worker.Handle(core.JobRunAdvance, e.advance)
 	e.Scheduler.Register(worker)
@@ -273,8 +282,8 @@ func (e *Engine) wire() error {
 	e.Pruner.Register(worker)
 	e.Flows = NewFlows(e.Services, e.Nodes)
 	e.Flows.localHosts = localHosts
-	e.Flows.policy = e.Policy
 	e.Flows.store = st
+	e.Flows.admit, e.Flows.template, e.Flows.plan = e.admit, e.checkedTemplate, e.Scheduler.Plan
 	gate.flows, validated.flows = e.Flows, e.Flows
 	return nil
 }

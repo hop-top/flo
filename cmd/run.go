@@ -422,7 +422,7 @@ func startRequest(ctx context.Context, s *core.Services, tenant core.TenantID, c
 			WithSuggestion("flo grant set " + caller + " profile.use:" + runAs)
 	}
 	return core.StartRequest{
-		Tenant: tenant, Flow: a.flow, Version: fv.Hash, Vars: vars,
+		Tenant: tenant, Flow: a.flow, Version: fv.Hash, Vars: vars, VarsChosen: len(provided) > 0,
 		Trigger: core.TriggerInfo{Kind: specrun.TriggerManual, Payload: payload}, IdemKey: a.key, StrictKey: true, StartedBy: caller, Record: a.record,
 	}, nil
 }

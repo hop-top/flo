@@ -1,7 +1,6 @@
 package api
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"net/http"
@@ -12,13 +11,11 @@ import (
 
 	"hop.top/flo/internal/core"
 	"hop.top/flo/internal/engine/serve"
-	"hop.top/flo/spec"
-	specrun "hop.top/flo/spec/run"
 )
 
 const (
-	maxDocument = 256 << 10
 	maxFlowName = 128
+	maxVersion  = 64
 	maxNames    = 50
 	// flowPage is the default and the largest page of the flow list.
 	flowPage = 50
@@ -43,24 +40,26 @@ type flowView struct {
 	Live     *versionView `json:"live"`
 	Triggers []string     `json:"triggers"`
 	Actions  []string     `json:"actions"`
+	// Installed: the version shown is an installed template; else it does
+	// not run.
+	Installed bool `json:"installed"`
 }
 
+// applyFlow takes a template by name: a service tenant's flows are the
+// installed ones, and it gives values only.
 func (s *Server) applyFlow(ctx context.Context, r *http.Request, t core.TenantID) (int, any, error) {
 	var in struct {
-		Document string `json:"document"`
+		Template string         `json:"template"`
+		Version  string         `json:"version"`
+		Values   map[string]any `json:"values"`
 	}
 	if err := decode(r, &in, false); err != nil {
 		return 0, nil, err
 	}
-	if in.Document == "" || len(in.Document) > maxDocument {
-		return 0, nil, core.Errorf(core.CodeUsage, "document: want 1 to %d bytes", maxDocument)
+	if in.Template == "" || len(in.Template) > maxFlowName || in.Version == "" || len(in.Version) > maxVersion {
+		return 0, nil, core.New(core.CodeUsage, "template and version are required")
 	}
-	// A single document: no bundle, so nothing is read from the server's disk.
-	src := serve.Source{File: "flow.yaml", Data: []byte(in.Document)}
-	if f, err := spec.ParseFlow(bytes.NewReader(src.Data), src.File); err == nil && len(f.Name) > maxFlowName {
-		return 0, nil, core.Errorf(core.CodeUsage, "flow name: at most %d characters", maxFlowName)
-	}
-	res, err := s.eng.Flows.Apply(ctx, t, s.eng.Config.Engine, src)
+	res, err := s.eng.ApplyTemplate(ctx, t, in.Template, in.Version, in.Values)
 	if err != nil {
 		return 0, nil, err //nolint:wrapcheck // *core.Error
 	}
@@ -75,9 +74,13 @@ func (s *Server) applyFlow(ctx context.Context, r *http.Request, t core.TenantID
 	}, nil
 }
 
-// flow builds the summary of one flow from its versions, newest first.
-func flow(name string, vs []core.FlowVersion) flowView {
-	out := flowView{Name: name, State: "draft", Latest: viewVersion(vs[0]), Triggers: []string{}, Actions: []string{}}
+// flowSummary is one flow's summary. No stored document is read for it.
+func (s *Server) flowSummary(ctx context.Context, t core.TenantID, name string) (flowView, error) {
+	vs, err := s.eng.Store.VersionsWithoutDocuments(ctx, t, name)
+	if err != nil {
+		return flowView{}, err //nolint:wrapcheck // *core.Error
+	}
+	out := flowView{Name: name, State: "draft", Latest: viewVersion(vs[0])}
 	shown := vs[0]
 	live := slices.IndexFunc(vs, func(v core.FlowVersion) bool { return v.State == core.FlowActive })
 	if live < 0 {
@@ -88,36 +91,12 @@ func flow(name string, vs []core.FlowVersion) flowView {
 		v := viewVersion(shown)
 		out.Live, out.State = &v, string(shown.State)
 	}
-	f, err := spec.ParseFlow(bytes.NewReader(shown.Source), name+".yaml")
-	if err != nil {
-		return out // a stored version that no longer parses has no parts to show
-	}
-	if set, err := specrun.Decode(f); err == nil {
-		for _, tr := range set.Triggers {
-			if k := string(tr.Kind); !slices.Contains(out.Triggers, k) {
-				out.Triggers = append(out.Triggers, k)
-			}
-		}
-	}
-	var walk func([]spec.Step)
-	walk = func(ss []spec.Step) {
-		for i := range ss {
-			if u := ss[i].Uses; u != "" && !slices.Contains(out.Actions, u) {
-				out.Actions = append(out.Actions, u)
-			}
-			walk(ss[i].Steps)
-		}
-	}
-	walk(f.Steps)
-	return out
-}
-
-func (s *Server) flowSummary(ctx context.Context, t core.TenantID, name string) (flowView, error) {
-	vs, err := s.eng.Services.Flows.ListVersions(ctx, t, name)
+	d, err := s.eng.Describe(t, shown)
 	if err != nil {
 		return flowView{}, err //nolint:wrapcheck // *core.Error
 	}
-	return flow(name, vs), nil
+	out.Installed, out.Triggers, out.Actions = d.Installed, d.Triggers, d.Actions
+	return out, nil
 }
 
 func (s *Server) listFlows(ctx context.Context, r *http.Request, t core.TenantID) (int, any, error) {
@@ -169,17 +148,10 @@ func (s *Server) pageFlows(ctx context.Context, r *http.Request, t core.TenantID
 		}
 		after = rest
 	}
-	all, err := s.eng.Services.Flows.ListFlows(ctx, t)
+	names, err := s.eng.Store.FlowNames(ctx, t, after, limit+1)
 	if err != nil {
 		return nil, nil, err //nolint:wrapcheck // *core.Error
 	}
-	var names []string
-	for _, f := range all {
-		if f.Name > after {
-			names = append(names, f.Name)
-		}
-	}
-	slices.Sort(names)
 	if len(names) <= limit {
 		return names, nil, nil
 	}

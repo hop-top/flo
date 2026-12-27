@@ -56,9 +56,6 @@ func EnvForFlow(f *spec.Flow, opts ...Option) (*Env, error) {
 
 // library are the options every environment starts from.
 func library(l Limits) []celgo.EnvOption {
-	if l.AllowList {
-		return restrictedEnv()
-	}
 	return []celgo.EnvOption{ext.Lists(), ext.Strings(ext.StringsMaxPrecision(maxPrecision)),
 		celgo.RegexProgramSizeLimit(maxRegexProgram)}
 }

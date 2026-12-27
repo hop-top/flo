@@ -221,6 +221,7 @@ func (e *Engine) TestFlow(ctx context.Context, tenant core.TenantID, req TestReq
 	}
 	defer func() { _ = sb.Close(context.WithoutCancel(ctx)) }()
 	scrub.sb, sb.learn = sb, scrub.learn
+	sb.chosenVars = len(req.Vars) > 0
 
 	run, recs, err := sb.runOnce(ctx, tenant, req.Caller, v, vars, trigger, choice.seed)
 	if err != nil {
@@ -293,6 +294,8 @@ type sandbox struct {
 	state core.StateStore
 	// learn, when set, is told the inputs of every node dispatched.
 	learn func(map[string]any)
+	// chosenVars: the test was given vars (core.StartRequest.VarsChosen).
+	chosenVars bool
 }
 
 // openSandbox opens an engine over a new data root that sees what the real
@@ -353,12 +356,12 @@ func (sb *sandbox) runOnce(ctx context.Context, tenant core.TenantID, caller str
 	svc := sb.Services
 	svc.State = seededState{StateStore: sb.state, seed: seed}
 	if _, _, err := svc.Flows.PutVersion(ctx, core.NewFlowVersion{
-		Tenant: tenant, Name: v.Name, Version: v.Version, Hash: v.Hash, Source: v.Source, Bundle: v.Bundle, At: svc.Clock.Now(),
+		Tenant: tenant, Name: v.Name, Version: v.Version, Hash: v.Hash, Source: v.Source, Bundle: v.Bundle, Values: v.Values, At: svc.Clock.Now(),
 	}); err != nil {
 		return core.Run{}, nil, err //nolint:wrapcheck // *core.Error
 	}
 	res, err := svc.Starter.Start(ctx, core.StartRequest{
-		Tenant: tenant, Flow: v.Name, Version: v.Hash, Vars: vars, StartedBy: caller,
+		Tenant: tenant, Flow: v.Name, Version: v.Hash, Vars: vars, VarsChosen: sb.chosenVars, StartedBy: caller,
 		Trigger: core.TriggerInfo{Kind: specrun.TriggerManual, Payload: trigger},
 	})
 	if err != nil {

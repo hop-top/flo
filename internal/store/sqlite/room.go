@@ -7,38 +7,102 @@ import (
 	"hop.top/flo/internal/core"
 )
 
-// PruneVersion removes the oldest version of flow that is not active and that
-// no run on record was made of; removed is false when there is none.
-func (s *Store) PruneVersion(ctx context.Context, tenant core.TenantID, flow string) (removed bool, err error) {
-	err = s.tx(ctx, tenant, func(tx *sql.Tx) error {
+// FlowNames are at most limit names of the tenant's flows after after, in
+// order.
+func (s *Store) FlowNames(ctx context.Context, tenant core.TenantID, after string, limit int) ([]string, error) {
+	q, err := s.read(ctx, tenant)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := q.QueryContext(ctx, `SELECT DISTINCT flow FROM flow_versions WHERE flow > ? ORDER BY flow LIMIT ?`, after, limit)
+	if err != nil {
+		return nil, internal(err)
+	}
+	defer rows.Close() //nolint:errcheck // read-only cursor
+	var out []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, internal(err)
+		}
+		out = append(out, n)
+	}
+	return out, internal(rows.Err())
+}
+
+// VersionsWithoutDocuments are a flow's versions, newest first, their
+// documents not read.
+func (s *Store) VersionsWithoutDocuments(ctx context.Context, tenant core.TenantID, flow string) ([]core.FlowVersion, error) {
+	q, err := s.read(ctx, tenant)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := q.QueryContext(ctx, `SELECT doc FROM flow_versions WHERE flow = ? ORDER BY vseq DESC`, flow)
+	if err != nil {
+		return nil, internal(err)
+	}
+	defer rows.Close() //nolint:errcheck // read-only cursor
+	var out []core.FlowVersion
+	for rows.Next() {
+		var doc string
+		if err := rows.Scan(&doc); err != nil {
+			return nil, internal(err)
+		}
+		var v core.FlowVersion
+		if err := dec([]byte(doc), &v); err != nil {
+			return nil, internal(err)
+		}
+		out = append(out, v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, internal(err)
+	}
+	if len(out) == 0 {
+		return nil, flowNotFound(flow)
+	}
+	return out, nil
+}
+
+// SetTemplate writes a stored version again as the template it is, with the
+// values it is applied with. Its state stays.
+func (s *Store) SetTemplate(ctx context.Context, tenant core.TenantID, flow, hash string, source []byte, values map[string]any) error {
+	return s.tx(ctx, tenant, func(tx *sql.Tx) error {
 		vs, err := versions(ctx, tx, flow)
 		if err != nil {
 			return err
 		}
-		for i := len(vs) - 1; i >= 0; i-- { // oldest first
-			v := vs[i]
-			if v.State == core.FlowActive {
+		for _, v := range vs {
+			if v.Hash != hash {
 				continue
 			}
-			var runs int
-			if err := tx.QueryRowContext(ctx,
-				`SELECT COUNT(*) FROM runs WHERE flow = ? AND json_extract(doc, '$.flow.hash') = ?`,
-				flow, v.Hash).Scan(&runs); err != nil {
+			v.Values, v.Bundle = values, ""
+			if _, err := tx.ExecContext(ctx, `UPDATE flow_versions SET source = ? WHERE flow = ? AND hash = ?`, source, flow, hash); err != nil {
 				return internal(err)
 			}
-			if runs > 0 {
-				continue
-			}
-			removed = true
-			_, err := tx.ExecContext(ctx, `DELETE FROM flow_versions WHERE flow = ? AND hash = ?`, flow, v.Hash)
-			return internal(err)
+			return saveFlow(ctx, tx, v)
 		}
-		return nil
+		return flowNotFound(flow)
 	})
-	return removed, err
 }
 
-// DeleteFlow removes every version of flow, its state and its trigger fires.
+// LiveBytes is what the tenant's database holds: its pages in use. Pages
+// freed by a purge are not counted, though the file keeps them for reuse.
+func (s *Store) LiveBytes(ctx context.Context, tenant core.TenantID) (int64, error) {
+	q, err := s.read(ctx, tenant)
+	if err != nil {
+		return 0, err
+	}
+	var n int64
+	if err := q.QueryRowContext(ctx,
+		`SELECT (c.page_count - f.freelist_count) * p.page_size
+		 FROM pragma_page_count() c, pragma_freelist_count() f, pragma_page_size() p`).Scan(&n); err != nil {
+		return 0, internal(err)
+	}
+	return n, nil
+}
+
+// DeleteFlow removes every version of flow, its state, its triggers and
+// their fires.
 // An active flow (flow_active) and one with a run still open (flow_in_use)
 // are kept. Finished runs stay. A flow that is not there does nothing.
 func (s *Store) DeleteFlow(ctx context.Context, tenant core.TenantID, flow string) error {
@@ -66,6 +130,7 @@ func (s *Store) DeleteFlow(ctx context.Context, tenant core.TenantID, flow strin
 			`DELETE FROM state_kv WHERE flow = ?`,
 			`DELETE FROM fires WHERE flow = ?`,
 			`DELETE FROM planned_fires WHERE flow = ?`,
+			`DELETE FROM triggers WHERE flow = ?`,
 		} {
 			if _, err := tx.ExecContext(ctx, q, flow); err != nil {
 				return internal(err)

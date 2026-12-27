@@ -30,9 +30,7 @@ func (e *Env) CompileCondition(src string) (*Condition, error) {
 }
 
 func (e *Env) compileCondition(src string) (*Condition, Errors) {
-	// An allow-list environment has no legacy form: that one compares the
-	// text of whatever it reads, a list or a map too.
-	if strings.TrimSpace(src) == "" || (!e.limits.AllowList && spec.IsLegacyCondition(src)) {
+	if strings.TrimSpace(src) == "" || spec.IsLegacyCondition(src) {
 		return &Condition{src: src, legacy: strings.TrimSpace(src) != ""}, nil
 	}
 	expr, off, err := conditionExpr(src)

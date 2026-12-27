@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 
 	secretfile "hop.top/kit/go/storage/secret/file"
 
@@ -67,7 +66,8 @@ func (e *Engine) CheckSecretsKey(ctx context.Context) error {
 	if check.Sealed {
 		return nil
 	}
-	if err := e.sealSecrets(ctx); err != nil {
+	sealed, err := e.sealSecrets(ctx)
+	if err != nil || !sealed {
 		return err
 	}
 	check.Sealed = true
@@ -75,20 +75,41 @@ func (e *Engine) CheckSecretsKey(ctx context.Context) error {
 }
 
 // sealSecrets encrypts the tenants' secrets stored plain. The service's own
-// files beside them are not secrets of a tenant.
-func (e *Engine) sealSecrets(ctx context.Context) error {
+// files beside them are not secrets of a tenant. all is false when a tenant's
+// could not be: its start-up pass says why and tries again, and the check is
+// left unsealed so that the next start does too.
+func (e *Engine) sealSecrets(ctx context.Context) (all bool, err error) {
+	ents, err := os.ReadDir(e.secretsDir())
+	if errors.Is(err, fs.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, core.Wrap(core.CodeInternal, err)
+	}
+	all = true
+	for _, ent := range ents {
+		t := core.TenantID(ent.Name())
+		if !ent.IsDir() || !t.Valid() {
+			continue
+		}
+		if err := e.sealTenant(ctx, t); err != nil {
+			e.failTenant(t, "secrets", err)
+			all = false
+		}
+	}
+	return all, nil
+}
+
+// sealTenant encrypts what one tenant has stored plain.
+func (e *Engine) sealTenant(ctx context.Context, t core.TenantID) error {
 	dir := e.secretsDir()
 	plain := secretfile.New(dir, nil)
 	sealed := secretfile.New(dir, e.Config.SecretsKeeper)
-	keys, err := plain.List(ctx, "")
+	keys, err := plain.List(ctx, string(t)+"/")
 	if err != nil {
 		return core.Wrap(core.CodeInternal, err)
 	}
 	for _, key := range keys {
-		tenant, _, nested := strings.Cut(key, "/")
-		if !nested || !core.TenantID(tenant).Valid() {
-			continue
-		}
 		if _, err := sealed.Get(ctx, key); err == nil {
 			continue // sealed before the start was cut short, or since
 		}

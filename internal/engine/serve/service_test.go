@@ -20,11 +20,8 @@ func TestSandboxKeepsTheServiceMark(t *testing.T) {
 	r := newRestricted(t)
 	r.cfg.Tenant = brand
 	r.open()
-	v, err := r.apply(brand, "flo", doc("steps:\n  - id: a\n    uses: platform/notify@1\n    with: { lead: \"{{ config.other.url }}\" }\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	res, err := r.eng.TestFlow(bg, brand, serve.TestRequest{Flow: "f", Ref: v.Hash, Caller: "flo"})
+	hash := r.template("steps:\n  - id: a\n    uses: platform/notify@1\n    with: { lead: \"{{ config.other.url }}\" }\n")
+	res, err := r.eng.TestFlow(bg, brand, serve.TestRequest{Flow: "f", Ref: hash, Caller: "flo"})
 	said := strings.ToLower(spew(res, err))
 	if !strings.Contains(said, string(core.CodeUnresolvedRef)) {
 		t.Fatalf("the sandbox read another pack's configuration: %s", said)

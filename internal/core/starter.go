@@ -27,9 +27,14 @@ type StarterDeps struct {
 	RunLog RunLog
 	// Limits, when set, bounds the expressions a start evaluates.
 	Limits func(tenant TenantID) (RunLimits, error)
-	// Admit, when set, is asked about the flow as written before any of its
-	// expressions is compiled.
-	Admit func(tenant TenantID, f *spec.Flow) error
+	// Admit, when set, is asked about a version before its document is read.
+	// For a tenant whose flows are installed templates it answers the values
+	// the version was applied with, the only vars such a run has; nil for any
+	// other tenant.
+	Admit func(tenant TenantID, v FlowVersion) (values map[string]any, err error)
+	// Meter, when set, is asked before a new run is made, a repeat of a key
+	// not included: it refuses a tenant over its start rate or storage.
+	Meter func(ctx context.Context, tenant TenantID) error
 }
 
 type starter struct {
@@ -95,18 +100,23 @@ func (s *starter) Start(ctx context.Context, req StartRequest) (StartResult, err
 			return StartResult{Run: r}, nil
 		}
 	}
-	if req.Version == "" && req.Expect != "" && fv.Hash != req.Expect {
-		return StartResult{}, Errorf(CodeFlowVersionConflict, "flow %s: another version became active, try again", req.Flow).
-			WithTransience(TransienceTransient)
+	// given is what the caller asked for: what a repeat is compared on.
+	given := req
+	if s.Admit != nil {
+		values, err := s.Admit(req.Tenant, fv)
+		if err != nil {
+			return StartResult{}, err
+		}
+		if values != nil {
+			if req.VarsChosen {
+				return StartResult{}, Errorf(CodeInvalidVar, "flow %s: its vars are the values it was applied with", fv.Name)
+			}
+			req.Vars = values
+		}
 	}
 	f, err := spec.ParseFlow(bytes.NewReader(fv.Source), fv.Name+".yaml")
 	if err != nil {
 		return StartResult{}, Wrap(CodeInvalidFlow, err)
-	}
-	if s.Admit != nil {
-		if err := s.Admit(req.Tenant, f); err != nil {
-			return StartResult{}, err
-		}
 	}
 	if err := cel.Validate(f); err != nil {
 		return StartResult{}, Wrap(CodeInvalidFlow, err)
@@ -129,6 +139,11 @@ func (s *starter) Start(ctx context.Context, req StartRequest) (StartResult, err
 	if err != nil {
 		return StartResult{}, err
 	}
+	if s.Meter != nil {
+		if err := s.Meter(ctx, req.Tenant); err != nil {
+			return StartResult{}, err
+		}
+	}
 	id := NewRunID(s.IDs)
 	dec, err := s.Groups.Admit(ctx, GroupRequest{
 		Tenant: req.Tenant, Group: group, Max: set.Concurrency.Max,
@@ -148,8 +163,8 @@ func (s *starter) Start(ctx context.Context, req StartRequest) (StartResult, err
 		ID: id, Tenant: req.Tenant, Flow: fv.Ref(), Vars: req.Vars, Trigger: req.Trigger,
 		IdemKey: req.IdemKey, Group: group, GroupMax: set.Concurrency.Max, Admitted: dec.Action == GroupRun,
 		StartedBy: req.StartedBy, RunAs: runAs, Record: req.Record, At: now,
-		// A restricted tenant's old versions make room for new ones.
-		PinnedVersion: limits.Expr.AllowList,
+		// The version may be deleted while the start is at work.
+		PinnedVersion: limits.PinVersion,
 	})
 	if err != nil {
 		_ = s.Groups.Abandon(ctx, req.Tenant, group, id)
@@ -158,7 +173,7 @@ func (s *starter) Start(ctx context.Context, req StartRequest) (StartResult, err
 	if !created {
 		_ = s.Groups.Abandon(ctx, req.Tenant, group, id)
 		if req.StrictKey {
-			return s.repeat(ctx, req, run) // another process made it meanwhile
+			return s.repeat(ctx, given, run) // another process made it meanwhile
 		}
 		return StartResult{Run: run}, nil
 	}

@@ -40,7 +40,7 @@ func (s *FlowStore) PutVersion(_ context.Context, in core.NewFlowVersion) (core.
 	}
 	v := core.FlowVersion{
 		Tenant: in.Tenant, Name: in.Name, Version: in.Version, Hash: in.Hash, Seq: len(d.flows[in.Name]) + 1,
-		Source: clone(in.Source), Bundle: in.Bundle, State: core.FlowDraft, CreatedAt: at,
+		Source: clone(in.Source), Bundle: in.Bundle, Values: in.Values, State: core.FlowDraft, CreatedAt: at,
 	}
 	d.flows[in.Name] = append(d.flows[in.Name], v)
 	return clone(v), true, nil

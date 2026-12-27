@@ -135,6 +135,17 @@ type Config struct {
 	// purged.
 	RunsRetention time.Duration
 
+	// StorageQuota is the most bytes one service tenant keeps on disk; zero
+	// is DefaultStorageQuota, a negative value sets no quota.
+	StorageQuota int64
+	// StartRate is how many runs of one service tenant may start in an hour,
+	// StartBurst how many at once. Zero takes the defaults, a negative rate
+	// sets no limit.
+	StartRate, StartBurst int
+	// TenantRetry is how often a tenant whose start-up pass failed is tried
+	// again; zero is DefaultTenantRetry.
+	TenantRetry time.Duration
+
 	// SecretsKeeper, when set, encrypts the secrets of service tenants at
 	// rest.
 	SecretsKeeper secret.Keeper
@@ -182,6 +193,15 @@ func (c *Config) defaults() error {
 	}
 	if c.Logger == nil {
 		c.Logger = slog.Default()
+	}
+	if c.StorageQuota == 0 {
+		c.StorageQuota = DefaultStorageQuota
+	}
+	if c.StartRate == 0 {
+		c.StartRate = DefaultStartRate
+	}
+	if c.StartBurst <= 0 {
+		c.StartBurst = DefaultStartBurst
 	}
 	return nil
 }

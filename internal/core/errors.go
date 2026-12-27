@@ -59,7 +59,6 @@ const (
 	CodeUnresolvedRef        Code = "unresolved_ref" // a reference found no value at run time
 	CodeEvalError            Code = "eval_error"
 	CodeExpressionLimit      Code = "expression_limit" // an expression, or its values, passed a limit
-	CodeExpressionForm       Code = "expression_form"  // a form a service tenant's expression may not use
 	CodeRunLimit             Code = "run_limit"        // a run passed its step, element or data limit
 	CodeRunCancelled         Code = "run_cancelled"
 	CodeInternal             Code = "internal"
@@ -119,6 +118,7 @@ const (
 	CodeTenantNotFound   Code = "tenant_not_found"
 	CodeOutputNotFound   Code = "output_not_found"
 	CodeDraftNotFound    Code = "draft_not_found"
+	CodeTemplateNotFound Code = "template_not_found" // no installed template of that name and version
 )
 
 // Conflict (exit 4).
@@ -136,7 +136,6 @@ const (
 	CodeApprovalAlreadyClosed Code = "approval_closed"
 	CodeKeyReused             Code = "idempotency_key_reused"
 	CodeTenantUnmanaged       Code = "tenant_unmanaged"    // a tenant the service did not create
-	CodeTooMany               Code = "too_many"            // a tenant holds as many flows or versions as it may
 	CodeFlowActive            Code = "flow_active"         // an active flow is not deleted
 	CodeFlowInUse             Code = "flow_in_use"         // a flow with a run still open is not deleted
 	CodeEpochStale            Code = "epoch_stale"         // an access set older than the one held (bos.access/v1)
@@ -152,6 +151,8 @@ const (
 	CodeProviderRateLimited Code = "provider_rate_limited"
 	CodeEngineUnreachable   Code = "engine_unreachable"
 	CodeCheckUnavailable    Code = "check_unavailable"
+	CodeStartRate           Code = "start_rate_exceeded"    // a tenant started as many runs as it may for now
+	CodeStorageQuota        Code = "storage_quota_exceeded" // a tenant keeps as much on disk as it may
 
 	CodeAwaitingApproval Code = "awaiting_approval"
 )
@@ -173,7 +174,7 @@ func buildCodeTable() map[Code]codeInfo {
 	set(ExitGeneral, TransiencePermanent,
 		CodeRunFailed, CodeCheckFailed, CodeBudgetExceeded, CodeOutputInvalid, CodeInputInvalid,
 		CodeNodeReportedFailure, CodeUpstreamFailed, CodeStateTooLarge, CodeDecisionNotRecorded,
-		CodeUncertain, CodeTrustCapped, CodeUnresolvedRef, CodeEvalError, CodeExpressionLimit, CodeExpressionForm, CodeRunLimit, CodeRunCancelled,
+		CodeUncertain, CodeTrustCapped, CodeUnresolvedRef, CodeEvalError, CodeExpressionLimit, CodeRunLimit, CodeRunCancelled,
 		CodeInternal, CodePlacementRefused, CodeIrreversibleUnsafe, CodeApprovalTimedOut)
 	set(ExitGeneral, TransienceTransient, CodeTimeout, CodeAdmissionUnavailable)
 	set(ExitUsage, TransiencePermanent,
@@ -184,15 +185,15 @@ func buildCodeTable() map[Code]codeInfo {
 		CodeUnterminated, CodeUnknownStep, CodeUnknownStateKey, CodeOutOfScope, CodeCycle)
 	set(ExitNotFound, TransiencePermanent,
 		CodeNotFound, CodeFlowNotFound, CodeRunNotFound, CodeNodeNotFound, CodeApprovalNotFound, CodeItemNotFound,
-		CodeTriggerNotFound, CodeTaskNotFound, CodeJobNotFound, CodeTenantNotFound, CodeOutputNotFound, CodeDraftNotFound,
+		CodeTriggerNotFound, CodeTaskNotFound, CodeJobNotFound, CodeTenantNotFound, CodeOutputNotFound, CodeDraftNotFound, CodeTemplateNotFound,
 		CodeSecretNotFound, CodeScopeUnknown)
 	set(ExitConflict, TransiencePermanent,
 		CodeFlowVersionConflict, CodeDraftStale, CodeDraftDryRunFailed, CodeGrantProvisioned, CodeFlowNotActive, CodeDuplicate,
-		CodeNodeConflict, CodeApprovalAlreadyClosed, CodeKeyReused, CodeTenantUnmanaged, CodeTooMany, CodeFlowActive, CodeFlowInUse, CodeEpochStale, CodeBaseEpochMismatch)
+		CodeNodeConflict, CodeApprovalAlreadyClosed, CodeKeyReused, CodeTenantUnmanaged, CodeFlowActive, CodeFlowInUse, CodeEpochStale, CodeBaseEpochMismatch)
 	// A lost race is worth one retry against fresh state.
 	set(ExitConflict, TransienceTransient, CodeRunStateConflict, CodeApprovalConflict, CodeTriggerCASLost)
 	set(ExitPermission, TransiencePermanent, CodeGrantDenied, CodeAdmissionDenied, CodeFlowRestricted)
-	set(ExitTransient, TransienceTransient, CodeProviderRateLimited, CodeEngineUnreachable, CodeCheckUnavailable)
+	set(ExitTransient, TransienceTransient, CodeProviderRateLimited, CodeEngineUnreachable, CodeCheckUnavailable, CodeStartRate, CodeStorageQuota)
 	set(ExitAwaiting, TransienceTransient, CodeAwaitingApproval)
 	return t
 }

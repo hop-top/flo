@@ -4,6 +4,8 @@ package api_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -11,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -157,6 +160,8 @@ type rig struct {
 	logs *lockedBuf
 	cfg  serve.Config
 	stop func()
+	// installed are the templates the rig wrote, by name@version.
+	installed map[string]string
 }
 
 type lockedBuf struct {
@@ -341,14 +346,58 @@ steps:
     with: { lead: "{{ trigger.lead }}" }
 `
 
+var flowHead = regexp.MustCompile(`(?s)^.*?\bflow: (\S+)\nversion: (\S+)\n`)
+
+// template installs document as a template and returns its name and version:
+// the document's own, unless another document holds that one. Templates are
+// read at start, so the engine is restarted for a new one.
+func (r *rig) template(document string) (name, version string) {
+	r.t.Helper()
+	m := flowHead.FindStringSubmatch(document)
+	if m == nil {
+		r.t.Fatalf("no flow and version: %s", document)
+	}
+	name, version = m[1], m[2]
+	if held, ok := r.installed[name+"@"+version]; ok && held != document {
+		sum := sha256.Sum256([]byte(document))
+		version += "-" + hex.EncodeToString(sum[:4])
+		document = strings.Replace(document, "version: "+m[2]+"\n", "version: "+version+"\n", 1)
+	}
+	if r.installed == nil {
+		r.installed = map[string]string{}
+	}
+	if r.installed[name+"@"+version] != document {
+		r.installed[name+"@"+version] = document
+		writeTemplate(r.t, r.cfg.Root, name+"-"+version+".yaml", document)
+		r.restart()
+	}
+	return name, version
+}
+
+// apply applies document, installed as a template, for a tenant.
+func (r *rig) apply(tenant string, status int, document string) resp {
+	r.t.Helper()
+	name, version := r.template(document)
+	return r.want(status, "POST", "/v1/tenants/"+tenant+"/flows", map[string]any{"template": name, "version": version})
+}
+
+// use applies and activates document.
+func (r *rig) use(tenant, document string) {
+	r.t.Helper()
+	name, version := r.template(document)
+	applied := r.do("POST", "/v1/tenants/"+tenant+"/flows", map[string]any{"template": name, "version": version})
+	if applied.Status != 200 && applied.Status != 201 {
+		r.t.Fatalf("apply = %s", applied.Raw)
+	}
+	r.want(200, "POST", "/v1/tenants/"+tenant+"/flows/"+name+"/activate", map[string]any{"version": applied.str("version", "hash")})
+}
+
 // install creates the tenant with its key and the flow active.
 func (r *rig) install(tenant, document string) {
 	r.t.Helper()
-	base := "/v1/tenants/" + tenant
-	r.want(201, "PUT", base, nil)
-	r.want(204, "PUT", base+"/secrets/brand_key", map[string]any{"value": "key-of-" + tenant})
-	applied := r.want(201, "POST", base+"/flows", map[string]any{"document": document})
-	r.want(200, "POST", base+"/flows/"+applied.str("flow")+"/activate", nil)
+	r.template(document)
+	r.tenant(tenant)
+	r.use(tenant, document)
 }
 
 func start(key, lead string) map[string]any {

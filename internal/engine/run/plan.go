@@ -24,12 +24,9 @@ type plan struct {
 	flow     *spec.Flow // with the expanded step list
 	settings *specrun.Settings
 	env      *cel.Env
-	// nodeEnv compiles what a node declares, the operator's own text: the
-	// whole language, under the same cost and size limits.
-	nodeEnv *cel.Env
-	steps   []*stepPlan
-	byID    map[string]*stepPlan
-	returns map[string]*cel.Template
+	steps    []*stepPlan
+	byID     map[string]*stepPlan
+	returns  map[string]*cel.Template
 	// staticSteps is the `steps` namespace: static fields of every step.
 	staticSteps map[string]any
 	// bundle is the flow bundle directory, the nodes/ layer of node lookup.
@@ -75,6 +72,12 @@ func (e *Executor) loadPlan(ctx context.Context, run core.Run) (*plan, error) {
 	if err != nil {
 		return nil, err //nolint:wrapcheck // port error passes through
 	}
+	// Before the document is read: see core.StarterDeps.Admit.
+	if e.cfg.Admit != nil {
+		if _, err := e.cfg.Admit(run.Tenant, fv); err != nil {
+			return nil, err
+		}
+	}
 	f, err := spec.ParseFlow(bytes.NewReader(fv.Source), fv.Name+".yaml")
 	if err != nil {
 		return nil, core.Wrap(core.CodeInvalidFlow, err)
@@ -83,12 +86,6 @@ func (e *Executor) loadPlan(ctx context.Context, run core.Run) (*plan, error) {
 	if err != nil {
 		return nil, core.Wrap(core.CodeInvalidFlow, err)
 	}
-	if e.cfg.Admit != nil {
-		if err := e.cfg.Admit(run.Tenant, f); err != nil {
-			return nil, err
-		}
-	}
-	// After the flow was admitted: nothing compiles what was refused.
 	if err := cel.Validate(f); err != nil {
 		return nil, core.Wrap(core.CodeInvalidFlow, err)
 	}
@@ -108,24 +105,13 @@ func (e *Executor) loadPlan(ctx context.Context, run core.Run) (*plan, error) {
 	if err != nil {
 		return nil, core.Wrap(core.CodeInvalidFlow, err)
 	}
-	if e.cfg.Check != nil {
-		if err := e.cfg.Check(ctx, run.Tenant, f, steps, fv.Bundle); err != nil {
-			return nil, err
-		}
-	}
 	ef := *f
 	ef.Steps = steps
 	env, err := cel.EnvForFlow(&ef, cel.WithLimits(limits.Expr))
 	if err != nil {
 		return nil, core.Wrap(core.CodeInternal, err)
 	}
-	whole := limits.Expr
-	whole.AllowList = false
-	nodeEnv, err := cel.EnvForFlow(&ef, cel.WithLimits(whole))
-	if err != nil {
-		return nil, core.Wrap(core.CodeInternal, err)
-	}
-	p := &plan{nodeEnv: nodeEnv, limits: limits, config: config, flow: &ef, settings: set, env: env, byID: map[string]*stepPlan{}, staticSteps: map[string]any{}, bundle: fv.Bundle}
+	p := &plan{limits: limits, config: config, flow: &ef, settings: set, env: env, byID: map[string]*stepPlan{}, staticSteps: map[string]any{}, bundle: fv.Bundle}
 	for i := range steps {
 		sp, err := e.compileStep(ctx, p, run, &steps[i], i)
 		if err != nil {

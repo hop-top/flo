@@ -23,9 +23,9 @@ type Limits struct {
 	// ValueBytes is the largest value built or returned, by the size of
 	// ValueSize.
 	ValueBytes int
-	// AllowList takes the listed forms only (CodeForm, forms.go): what a
-	// restricted flow is compiled with.
-	AllowList bool
+	// PriceConversions charges a conversion of a text for its length, for
+	// flows that convert what comes from outside.
+	PriceConversions bool
 }
 
 // DefaultLimits are the limits of an environment that names none.
@@ -58,7 +58,7 @@ func WithLimits(l Limits) Option {
 		if l.ValueBytes > 0 {
 			o.limits.ValueBytes = l.ValueBytes
 		}
-		o.limits.AllowList = o.limits.AllowList || l.AllowList
+		o.limits.PriceConversions = o.limits.PriceConversions || l.PriceConversions
 	}
 }
 
@@ -70,12 +70,15 @@ func optionsOf(opts []Option) options {
 	return o
 }
 
+// conversions are the functions that read a whole text.
+var conversions = map[string]bool{"int": true, "uint": true, "double": true, "string": true, "bool": true}
+
 // charger prices the calls CEL cannot. A function whose overload is chosen at
 // run time (its arguments are dyn, as every namespace of a flow is) costs one
 // unit however long they are, so a concatenation of megabytes is nearly free.
 // Those calls are charged for the bytes they read and build.
 //
-// In an allow-list environment a conversion of a text is charged for its
+// With Limits.PriceConversions a conversion of a text is charged for its
 // length too: CEL prices one of a known type as one unit, and parsing reads it
 // all.
 type charger struct{ conversions bool }

@@ -92,7 +92,7 @@ func (s *FlowStore) PutVersion(ctx context.Context, in core.NewFlowVersion) (cor
 		}
 		v = core.FlowVersion{
 			Tenant: in.Tenant, Name: in.Name, Version: in.Version, Hash: in.Hash, Seq: n + 1,
-			Source: in.Source, Bundle: in.Bundle, State: core.FlowDraft, CreatedAt: at,
+			Source: in.Source, Bundle: in.Bundle, Values: in.Values, State: core.FlowDraft, CreatedAt: at,
 		}
 		doc, err := enc(v)
 		if err != nil {

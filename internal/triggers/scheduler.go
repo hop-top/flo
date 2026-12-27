@@ -30,6 +30,9 @@ type Deps struct {
 	RunLog core.RunLog
 	// StartedBy is the profile runs started by a fire carry; default "flo".
 	StartedBy string
+	// Admit, when set, is asked about a version before its document is read
+	// (core.StarterDeps.Admit).
+	Admit func(tenant core.TenantID, v core.FlowVersion) (map[string]any, error)
 }
 
 // Scheduler implements core.TriggerSync and handles the fire jobs.
@@ -78,6 +81,11 @@ func decodeTriggers(v core.FlowVersion) ([]specrun.Trigger, error) {
 func (s *Scheduler) Sync(ctx context.Context, tenant core.TenantID, v core.FlowVersion) error {
 	if err := core.RequireTenant(tenant); err != nil {
 		return err
+	}
+	if s.Admit != nil {
+		if _, err := s.Admit(tenant, v); err != nil {
+			return err
+		}
 	}
 	declared, err := decodeTriggers(v)
 	if err != nil {
@@ -238,6 +246,30 @@ func (s *Scheduler) Unsync(ctx context.Context, tenant core.TenantID, flow strin
 	return errors.Join(errs...)
 }
 
+// Plan works out the schedules of a version without storing anything: what
+// would keep Sync from arming them.
+func (s *Scheduler) Plan(v core.FlowVersion) error {
+	declared, err := decodeTriggers(v)
+	if err != nil {
+		return err
+	}
+	now := s.Clock.Now()
+	for _, tr := range declared {
+		if tr.Kind != specrun.TriggerSchedule {
+			continue
+		}
+		sc, err := compile(core.TriggerRecord{Spec: tr})
+		if err != nil {
+			return err
+		}
+		sc.anchor = dayStart(now, sc.loc)
+		if _, _, err := sc.next(now); err != nil {
+			return core.Errorf(core.CodeInvalidFlow, "schedule %q: %w", tr.RRule, err)
+		}
+	}
+	return nil
+}
+
 // Reconcile is the startup pass: it syncs the active version of every flow of
 // every tenant, which re-queues a schedule's lost next fire and restores a
 // registration a crash left half written. Paused flows are left alone.
@@ -248,15 +280,22 @@ func (s *Scheduler) Reconcile(ctx context.Context) error {
 	}
 	var errs []error
 	for _, t := range tenants {
-		flows, err := s.Flows.ListFlows(ctx, t)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		for _, f := range flows {
-			if f.Active != nil {
-				errs = append(errs, s.Sync(ctx, t, *f.Active))
-			}
+		errs = append(errs, s.ReconcileTenant(ctx, t))
+	}
+	return errors.Join(errs...)
+}
+
+// ReconcileTenant is Reconcile of one tenant; one flow that fails does not
+// keep the others from being synced.
+func (s *Scheduler) ReconcileTenant(ctx context.Context, t core.TenantID) error {
+	flows, err := s.Flows.ListFlows(ctx, t)
+	if err != nil {
+		return err //nolint:wrapcheck // port error passes through
+	}
+	var errs []error
+	for _, f := range flows {
+		if f.Active != nil {
+			errs = append(errs, s.Sync(ctx, t, *f.Active))
 		}
 	}
 	return errors.Join(errs...)
