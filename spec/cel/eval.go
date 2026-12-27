@@ -1,6 +1,7 @@
 package cel
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -13,16 +14,35 @@ import (
 // Eval evaluates the expression against act and returns a plain Go value:
 // bool, int64, uint64, float64, string, []byte, nil, []any, map[string]any
 // (time.Duration and time.Time for those CEL types). A reference to a
-// missing key is an *Error with code unresolved_ref; any other failure has
-// code eval_error.
+// missing key is an *Error with code unresolved_ref, a passed limit one with
+// code expression_limit; any other failure has code eval_error.
 func (x *Expr) Eval(act Activation) (any, error) {
-	v, _, err := x.prg.Eval(aliasIn(act))
+	return x.EvalContext(context.Background(), act)
+}
+
+// EvalContext is Eval, stopped when ctx ends: the error then wraps ctx's.
+func (x *Expr) EvalContext(ctx context.Context, act Activation) (any, error) {
+	return x.eval(ctx, act, &meter{})
+}
+
+func (x *Expr) eval(ctx context.Context, act Activation, m *meter) (any, error) {
+	if ctx.Err() != nil {
+		return nil, evalError(ctx, ctx.Err())
+	}
+	v, det, err := x.prg.ContextEval(ctx, aliasIn(act))
 	if err != nil {
-		code := CodeEval
-		if strings.Contains(err.Error(), "no such key") || strings.Contains(err.Error(), "no such attribute") {
-			code = CodeUnresolved
+		return nil, evalError(ctx, err)
+	}
+	var cost uint64
+	if det != nil {
+		if c := det.ActualCost(); c != nil {
+			cost = *c
 		}
-		return nil, &Error{Code: code, Msg: strings.ReplaceAll(err.Error(), inAlias, "in")}
+	}
+	// Measured before it is copied out: a list of one large string a million
+	// times is small until then.
+	if lerr := m.charge(x.limits, cost, ValueSize(v, x.limits.ValueBytes-m.bytes)); lerr != nil {
+		return nil, lerr
 	}
 	return toNative(v), nil
 }

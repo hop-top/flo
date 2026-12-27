@@ -20,6 +20,8 @@ const (
 	CodeCycle         = "cycle"
 	CodeUnresolved    = "unresolved_ref"
 	CodeEval          = "eval_error"
+	// CodeLimit: an expression, or the values it builds, passed a limit.
+	CodeLimit = "expression_limit"
 )
 
 // Error is one problem with one expression. Line and Col are 1-based

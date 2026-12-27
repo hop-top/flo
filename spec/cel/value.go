@@ -1,6 +1,7 @@
 package cel
 
 import (
+	"context"
 	"fmt"
 	"sort"
 )
@@ -135,15 +136,21 @@ func atPath(errs Errors, path string) Errors {
 // (code unresolved_ref) with Field set to the leaf's path, so the caller can
 // tell an absent result (§5.7) from another failure.
 func (v *Value) Render(act Activation) (any, error) {
-	return v.render("", act)
+	return v.RenderContext(context.Background(), act)
 }
 
-func (v *Value) render(path string, act Activation) (any, error) {
+// RenderContext is Render, stopped when ctx ends. The limits bound the
+// expressions of the whole tree together.
+func (v *Value) RenderContext(ctx context.Context, act Activation) (any, error) {
+	return v.render(ctx, "", act, &meter{})
+}
+
+func (v *Value) render(ctx context.Context, path string, act Activation, m *meter) (any, error) {
 	switch v.kind {
 	case vkLiteral:
 		return v.lit, nil
 	case vkTemplate:
-		out, err := v.tmpl.Render(act)
+		out, err := v.tmpl.render(ctx, act, m)
 		if err != nil {
 			return nil, withField(err, path)
 		}
@@ -151,7 +158,7 @@ func (v *Value) render(path string, act Activation) (any, error) {
 	case vkList:
 		out := make([]any, len(v.list))
 		for i, it := range v.list {
-			r, err := it.render(fmt.Sprintf("%s[%d]", path, i), act)
+			r, err := it.render(ctx, fmt.Sprintf("%s[%d]", path, i), act, m)
 			if err != nil {
 				return nil, err
 			}
@@ -161,7 +168,7 @@ func (v *Value) render(path string, act Activation) (any, error) {
 	default:
 		out := make(map[string]any, len(v.fields))
 		for _, f := range v.fields {
-			r, err := f.val.render(joinPath(path, f.key), act)
+			r, err := f.val.render(ctx, joinPath(path, f.key), act, m)
 			if err != nil {
 				return nil, err
 			}

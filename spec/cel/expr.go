@@ -1,6 +1,7 @@
 package cel
 
 import (
+	"slices"
 	"sort"
 	"strings"
 
@@ -12,10 +13,11 @@ import (
 
 // Expr is one compiled CEL expression.
 type Expr struct {
-	src  string
-	prg  celgo.Program
-	out  *celgo.Type
-	refs Refs
+	src    string
+	prg    celgo.Program
+	out    *celgo.Type
+	refs   Refs
+	limits Limits
 }
 
 // Refs are the declared names an expression reads, found in the checked
@@ -67,12 +69,15 @@ func (e *Env) compile(expr, field string, off int) (*Expr, Errors) {
 	if iss != nil && iss.Err() != nil {
 		return nil, issueErrors(iss, at, CodeType, calls)
 	}
-	prg, err := e.env.Program(checked)
+	prg, err := e.env.Program(checked,
+		celgo.CostTracking(charger{}), celgo.CostLimit(e.limits.Cost), celgo.InterruptCheckFrequency(interruptEvery))
 	if err != nil {
 		line, col := lineCol(field, off)
 		return nil, Errors{{Code: CodeType, Msg: err.Error(), Line: line, Col: col}}
 	}
-	return &Expr{src: expr, prg: prg, out: checked.OutputType(), refs: collectRefs(checked)}, nil
+	refs := collectRefs(checked)
+	refs.Namespaces = slices.DeleteFunc(refs.Namespaces, func(n string) bool { return !e.declares(n) })
+	return &Expr{src: expr, prg: prg, out: checked.OutputType(), refs: refs, limits: e.limits}, nil
 }
 
 func issueErrors(iss *celgo.Issues, at func(int, int) (int, int), code string, calls map[string]bool) Errors {

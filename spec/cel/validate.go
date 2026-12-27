@@ -51,6 +51,7 @@ func Validate(f *spec.Flow) error {
 	v.list(f.Steps, nil)
 	v.returns()
 	v.triggers()
+	v.group()
 	return v.errs.orNil()
 }
 
@@ -253,6 +254,28 @@ func (v *validator) returns() {
 		}
 		for _, x := range t.Exprs() {
 			v.refs(top, field, x, sc)
+		}
+	}
+}
+
+// group checks concurrency.group, which is rendered when a run starts: only
+// trigger and the flow's vars are bound then.
+func (v *validator) group() {
+	text, ok := v.f.Concurrency["group"].(string)
+	if !ok {
+		return
+	}
+	t, errs := v.env.compileTemplate(text)
+	v.report("", "concurrency.group", errs...)
+	if t == nil {
+		return
+	}
+	for _, x := range t.Exprs() {
+		for _, ns := range x.Refs().Namespaces {
+			if _, isVar := v.f.Vars[ns]; ns == "trigger" || ns == "vars" || isVar {
+				continue
+			}
+			v.report("", "concurrency.group", &Error{Code: CodeOutOfScope, Msg: ns + " is not bound when a run starts; the group reads trigger and vars"})
 		}
 	}
 }
