@@ -294,7 +294,8 @@ bytes. An expression that reads nothing is checked when the flow is validated.
 These limits guard against mistakes, not against an attacker: a function or
 an equality can run or allocate far past them before it is counted. The
 service API therefore takes no flow written by a customer: its tenants use
-templates the operator installs (see the contract).
+templates the operator installs, held to a short list of expression forms
+(see the contract).
 
 ### 4.4 Conditions (`when`, `until`)
 
