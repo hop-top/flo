@@ -292,9 +292,9 @@ when a run starts, so it reads `trigger` and vars only, and is at most 1024
 bytes. An expression that reads nothing is checked when the flow is validated.
 
 These limits guard against mistakes, not against an attacker: a function or
-an equality can run or allocate far past them before it is counted. A
-restricted tenant's expressions are instead held to a list of forms (the
-service API contract), and are refused with `expression_form` outside it.
+an equality can run or allocate far past them before it is counted. The
+service API therefore takes no flow written by a customer: its tenants use
+templates the operator installs (see the contract).
 
 ### 4.4 Conditions (`when`, `until`)
 

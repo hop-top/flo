@@ -4,8 +4,8 @@ info:
   version: 0.1.0
   license: { name: MIT }
   description: |
-    HTTP API of `flo api serve`, for a host platform that installs ready-made
-    flows for its customers. One process serves every tenant. Each call names
+    HTTP API of `flo api serve`, for a host platform whose operator installs
+    ready-made flows that its customers switch on and off. One process serves every tenant. Each call names
     its tenant in the path and reaches that tenant's data only.
 
     Private network only. No TLS: terminate it in front, if at all.
@@ -13,77 +13,109 @@ info:
     Every call but the two health probes needs
     `Authorization: Bearer <service token>`.
 
-    A flow may use actions of the platform pack only; anything else is
-    `flow_restricted`, at apply and again when a run starts. So are `include`,
-    a flow that unrolls to more than 200 steps, a `retry.max_attempts` over
-    10, a `retry.backoff` over 1h and a step `timeout` over 2m. Its `config`
-    namespace holds the platform pack's settings only. A flow that cannot be
-    read as a flow is `invalid_flow`, not `flow_restricted`.
+    **Flows are templates.** A service tenant's flows are the templates
+    installed with the platform pack, `<packs>/<pack>/templates/*.yaml` on the
+    operator's disk, read once at start. A tenant applies one by name and
+    version with its values, then switches it on and off. No call takes a flow
+    document. Flows written by customers are not supported in this stage: one
+    process serves every tenant, and a hostile document still finds ways
+    through limits set inside a shared process.
 
-    **Expressions** of a service tenant's flow use the forms below and no
-    other, checked on the parsed and type-checked text at apply, when a run
-    starts and when it is run. Anything else is `expression_form`, and the
-    message names the form.
+    What is stored and run is a template by the SHA-256 of its bytes, the
+    version's `hash`. A stored flow whose bytes are no installed template (an
+    older document, a changed row, a template taken off the disk) does not
+    run: start and activate answer `flow_restricted`, `GET .../flows` says
+    `installed: false`, and it can still be paused and deleted.
 
-    - Literals of scalars.
-    - Reading a variable, a field, or an index by a constant: of `trigger`,
-      `vars` (also by bare name), `steps`, `results`, `state`, `config`,
-      `run`, `in`, and of `item`, `index` and `result` where they are bound.
-      A namespace is read by field, never as a whole.
-    - `has()`.
-    - `!`, `&&`, `||`, the conditional, `<`, `<=`, `>`, `>=`.
-    - `==` and `!=` where one side is a scalar by its text (a literal, a
-      conversion, arithmetic, a comparison); the other may be a value read or
-      a literal list. Two values read are not compared: write
-      `string(a) == b`.
-    - `in`, with a literal list of scalar literals on the right.
-    - `-`, `*`, `/`, `%` on numbers; `+` where one side is a number by its
-      text. A template joins text; `+` does not.
-    - `startsWith`, `endsWith`, `contains`, with a literal string argument.
-    - `int()`, `uint()`, `double()`, `string()`, `bool()`.
+    **Upgrading** a template: install the new version beside the old one (a
+    file of its own, its `version` raised) and restart. Then, per tenant,
+    apply the new version and activate it. Runs under way finish on the
+    version they began with, so keep the old file until none is left. A file
+    edited in place is another template: tenants must apply it again.
 
-    So there are no comprehensions or macros but `has()`, no regular
-    expressions, no `size()`, no `dyn()`, no function of the CEL extension
-    libraries, no list or map literal other than beside `==`, `!=` and `in`,
-    and no index computed from a value. `for_each` is one placeholder that
-    reads a list. A `when` is always CEL here: the recipe 0.1 comparison,
-    loose between text and numbers, is not read. An expression of N parts does at most N operations, each at
-    most linear in the size of what it reads; a string a run reads is a
-    request, a response of an action or a state value, at most 1 MiB.
+    **Values** are the template's `vars`. The template bounds each one:
 
-    Limits of one tenant's flows. A size is counted as the bytes of the
-    strings plus 8 for every value, a value held twice counting twice.
+        x-values:
+          greeting: { max_length: 120 }   # text, in bytes of UTF-8
+          count: { min: 1, max: 30 }      # integer or number
+          tags: { max_items: 5, max_length: 40 }   # list of texts
+        vars:
+          greeting: { type: string, default: hello }
+          count: { type: integer, required: true }
+          tags: { type: list, default: [] }
+          loud: { type: boolean, default: false }   # needs no bound
+
+    Maps and durations are not offered. A value is taken as the JSON type of
+    its var, nothing converted; else `invalid_var`. A value is data: it is
+    read by expressions and never becomes part of one, and in an action's
+    address it takes one escaped place.
+
+    A template may use the whole expression language and schedules. It may
+    use actions of the platform pack only, and no `include`, `exec`, `agent`,
+    `human`, sub-flow, `check`, calendar trigger or other `run_as`. Its
+    `config` namespace holds the platform pack's settings only. A template is
+    unreasonable, and the service then does not start, naming its file, when
+    it has YAML anchors or aliases; breaks a limit below; holds a schedule
+    that fires more often than the stated minimum, lists a BY value twice,
+    never occurs, has a sub-daily INTERVAL that does not divide the day, or a
+    jitter of the minimum or more (or negative); or has an expression that,
+    with its values as large as allowed, costs more than the stated dry cost.
+    A rule with no COUNT or UNTIL is accepted.
+
+    Limits. A size is counted as the bytes of the strings plus 8 for every
+    value, a value held twice counting twice.
 
     | Limit | Value | Over it |
     |---|---|---|
-    | Flow document | 256 KiB | refused |
-    | Text of one expression | 1024 bytes | `expression_form` |
-    | Parts (literals, names, fields, operators) of one expression | 100 | `expression_form` |
-    | Expressions of one flow | 500 | `expression_form` |
+    | Template file | 256 KiB | start refused |
+    | Vars of one template | 20 | start refused |
+    | Widest `max_length` of a value | 4096 | start refused |
+    | Widest `max_items` of a list value | 50 | start refused |
+    | Triggers of one template | 5 | start refused |
+    | Schedules of a template fire at most every | 15m | start refused |
+    | CEL cost of one expression when a template is read | 100,000 units | start refused |
     | CEL cost of one rendering (an expression, or all of a `with`) | 1,000,000 units | `expression_limit` |
     | Size built or returned by one rendering | 4 MiB | `expression_limit` |
     | Rendered concurrency group | 1024 bytes | `expression_limit` |
     | Elements of one `for_each` | 100 | `run_limit` |
-    | Steps a flow unrolls to | 200 | `flow_restricted` |
+    | Steps a flow unrolls to | 200 | start refused |
     | Step and element records of one run | 200 | `run_limit` |
     | Data one run keeps: step inputs, outputs, raw responses, element items, returns, state writes and its state snapshot | 32 MiB | `run_limit` |
-    | Returns of one version | 50 | `flow_restricted` |
+    | Returns of one version | 50 | start refused |
     | Returns of one run, together | 4 MiB | `run_limit` |
-    | State keys of one version | 50 | `flow_restricted` |
+    | State keys of one version | 50 | start refused |
     | State keys of one flow, over all runs and versions | 100 | `state_too_large` |
     | State of one flow, over all runs and versions | 4 MiB | `state_too_large` |
     | One state value | 1 MiB | `state_too_large` |
     | Response body of an action | 1 MiB | cut |
-    | Attempts of a step | 10 | refused at apply; a node's own is cut to it |
-    | Wait before a retry, `Retry-After` included | 1h | refused at apply; else cut to it |
-    | Time of one attempt | 2m | refused at apply; a node's own is cut to it |
+    | Attempts of a step | 10 | start refused; a node's own is cut to it |
+    | Wait before a retry, `Retry-After` included | 1h | start refused; else cut to it |
+    | Time of one attempt | 2m | start refused; a node's own is cut to it |
     | Attempts of one run in flight | 4 | queued |
-    | Flows of a tenant | 100 | `409 too_many` |
-    | Versions of one flow | 20 | the oldest one not active and with no run on record is removed; none: `409 too_many` |
+    | Storage of one tenant, by default | 2 GiB | `507 storage_quota_exceeded` |
+    | Runs of one tenant started in an hour, by default | 600 | `429 start_rate_exceeded` |
+    | Runs of one tenant started at once, by default | 100 | `429 start_rate_exceeded` |
     | Trigger fires kept | 1000 | oldest dropped |
     | Trigger event log | 4 MiB | oldest dropped |
 
-    A step's own `budget` counts over all its attempts.
+    A step's own `budget` counts over all its attempts. The cost and size
+    limits guard against a template's mistakes on large input; they are not a
+    wall against whoever writes a template.
+
+    **Storage** of a tenant is the live pages of its database, its run logs
+    and its secrets; its rows in the shared jobs database are not counted. It
+    is checked when a run starts, a template is applied and a secret is set.
+    Runs already started finish and write, so the quota can be passed by what
+    they keep (at most 32 MiB each). The daily purge of old runs frees it.
+    **Start rate**: a bucket per tenant of the burst, refilled at the hourly
+    rate; schedules count. A repeat of an `idempotency_key` does not. It is
+    kept in memory and full again after a restart. A scheduled fire refused by
+    either is recorded as skipped. Settings: `api.storage_quota` (bytes),
+    `api.start_rate`, `api.start_burst`; 0 sets no limit.
+
+    **One tenant's broken data** does not keep the service from starting. A
+    tenant whose start-up pass fails is marked, reported by `/readyz` and
+    tried again every 30s; the others are served.
 
     Workers: one tenant's jobs take at most `engine.tenant_share` of them at
     once (default a quarter of `engine.pollers`, which is 16 here, so 4), and
@@ -127,7 +159,11 @@ paths:
   /readyz:
     get:
       summary: Readiness (the engine has finished starting and is claiming jobs)
-      security: []
+      description: |
+        `failed` counts the tenants that could not be taken up and are tried
+        again; the service is ready all the same. With the service token,
+        `failed_tenants` names them.
+      security: [{}, { serviceToken: [] }]
       responses:
         "200": { $ref: "#/components/responses/Health" }
         "503": { $ref: "#/components/responses/Health" }
@@ -157,6 +193,10 @@ paths:
     delete:
       summary: Purge the tenant (flows, runs, logs, jobs, secrets, files)
       description: |
+        Another tenant's writes wait under 1s for it. With a jobs database
+        over 64 MiB, the tenant's id and run ids can stay in the file's unused
+        space until it is reused.
+
         Running steps of the tenant are interrupted. Irreversible. A repeat
         answers 204. A delete takes the tenant that was there when it
         arrived: a repeat that is still in flight when the tenant has been
@@ -189,6 +229,7 @@ paths:
         "204": { description: Stored }
         "400": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        "507": { $ref: "#/components/responses/Error" }
     delete:
       summary: Delete a secret; a missing one is not an error
       responses:
@@ -199,13 +240,13 @@ paths:
   /v1/tenants/{tenant}/flows:
     parameters: [{ $ref: "#/components/parameters/tenant" }]
     post:
-      summary: Apply a flow document
+      summary: Apply an installed template with values
       description: |
-        Validates, checks the restricted-flow rules and grants, and stores a
-        new version (state `draft`) when the bytes are new. The same bytes are
-        the same version. Applying does not activate. A flow holding 20
-        versions gives up its oldest one that is not active and has no run on
-        record; a removed version can no longer be activated or paused.
+        The flow is named as the template. Stores the version as `draft` when
+        the tenant does not hold it; one it holds takes the new values, at
+        once for new runs if it is the active one, and keeps its state. Runs
+        under way keep theirs. `values` left out, or a var left out, takes the
+        template's defaults. Applying does not activate.
       requestBody:
         required: true
         content:
@@ -213,17 +254,18 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [document]
+              required: [template, version]
               properties:
-                document: { type: string, maxLength: 262144, description: "flow.yaml, YAML or JSON text" }
+                template: { type: string, maxLength: 128 }
+                version: { type: string, maxLength: 64, description: "the template's own `version`" }
+                values: { type: object, description: "by the template's vars, as JSON values" }
       responses:
         default: { $ref: "#/components/responses/Error" }
-        "200": { description: Version already stored, content: { application/json: { schema: { $ref: "#/components/schemas/Applied" } } } }
+        "200": { description: Version already held, content: { application/json: { schema: { $ref: "#/components/schemas/Applied" } } } }
         "201": { description: New version, content: { application/json: { schema: { $ref: "#/components/schemas/Applied" } } } }
-        "403": { $ref: "#/components/responses/Error" }
-        "404": { $ref: "#/components/responses/Error" }
-        "409": { description: "`too_many`: flows of the tenant, or versions of the flow", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
-        "422": { $ref: "#/components/responses/Error" }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { description: "`template_not_found`, `tenant_not_found`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "507": { $ref: "#/components/responses/Error" }
     get:
       summary: Summaries of the tenant's flows, all in pages or the named ones
       parameters:
@@ -254,7 +296,7 @@ paths:
       summary: Delete a flow that is not active; a missing one is not an error
       description: |
         Removes its versions, state and triggers. Its finished runs stay, and
-        a repeat of a key with no `vars` still answers with its run. Pause an
+        a repeat of a key still answers with its run. Pause an
         active flow first (`flow_active`); a flow with a run not yet finished
         is kept (`flow_in_use`).
       responses:
@@ -269,6 +311,10 @@ paths:
       - { $ref: "#/components/parameters/flow" }
     post:
       summary: Make a version the one new runs start on; idempotent
+      description: |
+        A version is stored as active only with its schedules worked out; when
+        their fires cannot be queued, the version active before stays so, else
+        this one is left paused.
       requestBody: { $ref: "#/components/requestBodies/Version" }
       responses:
         default: { $ref: "#/components/responses/Error" }
@@ -298,10 +344,11 @@ paths:
     post:
       summary: Start a run of the active version
       description: |
-        `idempotency_key` is required. A repeat of a key returns its first
-        run, also after the flow was paused or changed. What the repeat gives
-        must match that run: each var it names, `trigger.kind`,
-        `trigger.event_id` and `trigger.payload`; else it is refused
+        The run's vars are the values the version was applied with; the call
+        gives none. `idempotency_key` is required. A repeat of a key returns
+        its first run, also after the flow was paused or changed. What the
+        repeat gives must match that run: `trigger.kind`, `trigger.event_id`
+        and `trigger.payload`; else it is refused
         (`idempotency_key_reused`). What it leaves out is not compared, so
         the key alone returns the run. Keys are per tenant and flow, and are
         forgotten when the run is purged.
@@ -315,7 +362,6 @@ paths:
               required: [idempotency_key]
               properties:
                 idempotency_key: { type: string, minLength: 1, maxLength: 200 }
-                vars: { type: object, description: "the flow's vars, as JSON values" }
                 trigger:
                   type: object
                   additionalProperties: false
@@ -336,7 +382,15 @@ paths:
         "422":
           description: |
             `eval_error`, `unresolved_ref` or `expression_limit` of the
-            concurrency group, `input_invalid`
+            concurrency group, `input_invalid`, `flow_restricted` (the active
+            version is not an installed template)
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429":
+          description: "`start_rate_exceeded`, class `transient`"
+          headers: { Retry-After: { schema: { type: integer }, description: seconds } }
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "507":
+          description: "`storage_quota_exceeded`, class `transient`: a purge frees it"
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
           description: |
@@ -419,20 +473,35 @@ components:
       description: Probe verdict
       content:
         application/json:
-          schema: { type: object, required: [status], properties: { status: { type: string, enum: [ok, unavailable] } } }
+          schema:
+            type: object
+            required: [status]
+            properties:
+              status: { type: string, enum: [ok, unavailable] }
+              failed: { type: integer, description: "tenants not taken up; left out when none" }
+              failed_tenants:
+                type: array
+                description: "with the service token only"
+                items:
+                  type: object
+                  required: [tenant, step, code]
+                  properties:
+                    tenant: { type: string }
+                    step: { type: string, description: "of the start-up pass: mark, grants, secrets, runs, schedules, calendar, retention, jobs" }
+                    code: { type: string }
     Error:
       description: |
         Error. 400 `usage`, `invalid_var`; 401 `unauthorized`; 403
         `grant_denied`; 404 `not_found`, `tenant_not_found` (also while the
-        tenant is being purged), `flow_not_found`, `run_not_found`; 405
-        `method_not_allowed`; 409 `tenant_unmanaged`, `flow_not_active`,
-        `flow_version_conflict`, `idempotency_key_reused`, `too_many`,
-        `flow_active`, `flow_in_use`; 413
+        tenant is being purged), `flow_not_found`, `run_not_found`,
+        `template_not_found`; 405 `method_not_allowed`; 409
+        `tenant_unmanaged`, `flow_not_active`, `flow_version_conflict`,
+        `idempotency_key_reused`, `flow_active`, `flow_in_use`; 413
         `body_too_large`; 415 `unsupported_media_type`; 422 `invalid_flow`,
-        `flow_restricted`, `expression_form`, `node_not_found`,
-        `expression_limit`,
+        `flow_restricted`, `node_not_found`, `expression_limit`,
         `eval_error`, `unresolved_ref`, `input_invalid` and other validation
-        codes; 503 `unavailable`; 500 `internal`. 401 is answered before
+        codes; 429 `start_rate_exceeded`; 503 `unavailable`; 507
+        `storage_quota_exceeded`; 500 `internal`. 401 is answered before
         anything is looked up.
       content:
         application/json:
@@ -484,7 +553,7 @@ components:
         warnings: { type: array, items: { $ref: "#/components/schemas/Issue" } }
     Flow:
       type: object
-      required: [name, state, latest, live, triggers, actions]
+      required: [name, state, latest, live, triggers, actions, installed]
       properties:
         name: { type: string }
         state:
@@ -495,8 +564,9 @@ components:
         live:
           oneOf: [{ $ref: "#/components/schemas/Version" }, { type: "null" }]
           description: the active version, else the paused one, else null
-        triggers: { type: array, items: { type: string }, description: "trigger kinds of the live version, else the latest" }
-        actions: { type: array, items: { type: string }, description: "action types of that version, e.g. platform/notify@1" }
+        triggers: { type: array, items: { type: string }, description: "trigger kinds of the live version, else the latest; empty when not installed" }
+        actions: { type: array, items: { type: string }, description: "action types of that version, e.g. platform/notify@1; empty when not installed" }
+        installed: { type: boolean, description: "that version is an installed template; else it does not run" }
     StateChange:
       type: object
       required: [flow, changed]
@@ -530,7 +600,7 @@ components:
             `admission_denied`, `flow_restricted`, `eval_error`,
             `unresolved_ref`, `budget_exceeded`, `state_too_large`,
             `node_not_found`, `invalid_flow`, `run_cancelled`, `internal`,
-            `expression_limit`, `expression_form`, `run_limit`.
+            `expression_limit`, `run_limit`.
             Treat an unknown code as a general failure.
         class: { type: string, enum: [transient, permanent, unknown] }
         message: { type: string }
