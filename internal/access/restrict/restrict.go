@@ -71,6 +71,8 @@ const (
 	// version declares.
 	MaxReturns   = 50
 	MaxStateKeys = 50
+	// MaxResultBytes is what the returns of one run may hold together.
+	MaxResultBytes = 4 << 20
 	// MaxFlowStateKeys and MaxFlowStateBytes bound what is stored as the
 	// state of one flow, over all its runs and versions.
 	MaxFlowStateKeys  = 100
@@ -96,7 +98,8 @@ func (p Policy) Limits() core.RunLimits {
 		MaxAttempts: MaxAttempts, MaxBackoff: MaxBackoff, MaxStepTimeout: MaxStepTimeout,
 		MaxItems: MaxItems, MaxRecords: MaxSteps, MaxRunBytes: MaxRunBytes,
 		MaxStateKeys: MaxFlowStateKeys, MaxStateBytes: MaxFlowStateBytes,
-		MaxParallel: MaxParallel, YieldRetries: true,
+		MaxResultBytes: MaxResultBytes,
+		MaxParallel:    MaxParallel, YieldRetries: true,
 	}
 }
 

@@ -25,6 +25,9 @@ type RunLimits struct {
 	// responses and element items, returns, state writes and its state
 	// snapshot, together.
 	MaxRunBytes int
+	// MaxResultBytes is the most one run returns, all returns together: it is
+	// stored whole with the run.
+	MaxResultBytes int
 	// MaxStateKeys and MaxStateBytes bound the stored state of one flow over
 	// all its runs.
 	MaxStateKeys  int

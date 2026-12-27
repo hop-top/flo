@@ -294,11 +294,7 @@ func (s *Server) getRun(ctx context.Context, r *http.Request, t core.TenantID) (
 	if err != nil {
 		return 0, nil, err
 	}
-	run, err := s.eng.Services.Runs.GetRun(ctx, t, id)
-	if err != nil {
-		return 0, nil, err //nolint:wrapcheck // *core.Error
-	}
-	recs, err := s.eng.Services.Runs.ListSteps(ctx, t, id)
+	run, recs, err := s.eng.Store.RunView(ctx, t, id)
 	if err != nil {
 		return 0, nil, err //nolint:wrapcheck // *core.Error
 	}

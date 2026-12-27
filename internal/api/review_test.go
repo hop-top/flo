@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -411,5 +412,55 @@ func TestConditionsAreNotTheLegacyComparison(t *testing.T) {
 	x := r.finish("acme", r.begin("acme", "k", "l1"))
 	if x.str("status") != "succeeded" || r.plat.calledBy("acme") != 1 {
 		t.Fatalf("a boolean equalled text: %s", x.Raw)
+	}
+}
+
+// allocated is what fn allocates, the server's work included.
+func allocated(fn func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	fn()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+// Lists, a run's detail and the retention purge do not read the values runs
+// keep: those are megabytes each, and there are many runs.
+func TestReadingRunsLeavesTheirValuesOnDisk(t *testing.T) {
+	r := newRig(t, func(c *serve.Config) { c.RunsRetention = time.Hour })
+	r.install("acme", flowOf("concurrency: { max: 30 }\n"+notifyStep+"returns:\n  a: '{{ trigger.big }}'\n  b: '{{ trigger.big }}'\n"))
+	big := map[string]any{"lead": "l1", "big": strings.Repeat("a", 900<<10)}
+	var ids []string
+	for i := range 30 {
+		ids = append(ids, r.beginWith("acme", fmt.Sprint(i), big))
+	}
+	for _, id := range ids {
+		r.finish("acme", id)
+	}
+	// 30 runs of 3 MB of values each: reading them is well over 100 MB.
+	const most = 30 << 20
+	if n := allocated(func() { r.want(200, "GET", "/v1/tenants/acme/runs?limit=100", nil) }); n > most {
+		t.Errorf("the list allocated %d MB", n>>20)
+	}
+	if n := allocated(func() { r.want(200, "GET", "/v1/tenants/acme/runs/"+ids[0], nil) }); n > 8<<20 {
+		t.Errorf("one run allocated %d MB", n>>20)
+	}
+	r.eng.Config.RunsRetention = time.Nanosecond // all of them are old
+	if n := allocated(func() {
+		if _, err := r.eng.PurgeRuns(t.Context(), "acme"); err != nil {
+			t.Error(err)
+		}
+	}); n > most {
+		t.Errorf("the purge allocated %d MB", n>>20)
+	}
+}
+
+// What a run returns is bounded: it is stored whole with the run.
+func TestReturnsOfARunAreBounded(t *testing.T) {
+	r := newRig(t)
+	r.install("acme", flowOf(notifyStep+"returns:\n  a: '{{ trigger.big }}'\n  b: '{{ trigger.big }}'\n  c: '{{ trigger.big }}'\n  d: '{{ trigger.big }}'\n  e: '{{ trigger.big }}'\n"))
+	x := r.finish("acme", r.beginWith("acme", "k", map[string]any{"lead": "l1", "big": strings.Repeat("a", 900<<10)}))
+	if x.str("failure", "code") != "run_limit" {
+		t.Fatalf("run = %s %s", x.str("status"), x.str("failure", "message"))
 	}
 }
