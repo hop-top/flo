@@ -148,8 +148,11 @@ info:
     at the stop before. A turn that only waits for a retry does not clear it.
     A run with a stop behind it is taken up only when no other such run is
     being worked on, so that a run that only stood beside the one that stops
-    the process is counted once, not up to the limit. A stop by signal that
-    drains is not counted.
+    the process is not counted again with it. Until the slower of two such runs
+    ends its turn the other waits, whatever its tenant. Runs with no stop yet
+    are not held back: a run that stands beside three different runs that each
+    stop the process is failed too. A stop by signal that drains is not
+    counted.
 
     **Storage** of a tenant is the live pages of its database, its run logs
     and its secrets; its rows in the shared jobs database are not counted. It
