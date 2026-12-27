@@ -44,5 +44,7 @@ func TestPollerCountsTheClaimItReleases(t *testing.T) {
 		t.Error("never released")
 	}
 	cancel()
-	<-done
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
 }
