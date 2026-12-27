@@ -26,7 +26,8 @@ flo api serve --listen 127.0.0.1:8787
 ```
 
 **Templates.** A template is a flow file in the platform pack:
-`packs/platform/templates/welcome.yaml`. All are read at start.
+`<data root>/packs/<pack>/templates/welcome.yaml`, where `<pack>` is
+`api.pack`. All are read at start. A flow file anywhere else is not offered.
 
 ```yaml
 flow: welcome
@@ -54,7 +55,8 @@ them, boolean logic, arithmetic, joining texts, `size`, a few string tests and
 conversions. No `map`, `filter`, `all` or other macro, no list functions, no
 `matches`, `indexOf`, `replace`, `split` or `join`. The contract has the list;
 a template using anything else stops the service, with its file and the
-expression named.
+expression named. The platform pack's nodes that a template can use are held
+to the same forms.
 
 **Upgrade.** Add the new version as a second file with a higher `version`,
 restart, then apply and activate it per tenant. Runs under way finish on
@@ -121,8 +123,8 @@ process dies counts as an attempt.
 (`engine.claim_ttl`, default 5m). Finished steps are not repeated; the
 interrupted one is sent again with the same `Idempotency-Key`.
 
-**A run that stops the process** is failed (`run_abandoned`) the third time,
-so it cannot take the service down again and again.
+**A run that stops the process** at the same place three times is failed
+(`run_abandoned`), so it cannot take the service down again and again.
 
 **Scheduled runs that did not start** (rate, quota and the like) are listed by
 `GET .../flows/{flow}/fires`, with time and reason.

@@ -14,8 +14,10 @@ info:
     `Authorization: Bearer <service token>`.
 
     **Flows are templates.** A service tenant's flows are the templates
-    installed with the platform pack, `<packs>/<pack>/templates/*.yaml` on the
-    operator's disk, read once at start. A tenant applies one by name and
+    installed with the platform pack: the files
+    `<data root>/packs/<pack>/templates/*.yaml` (`.yml` too), on the
+    operator's disk, read once at start. A flow file anywhere else, beside the
+    pack or in another directory of it, is not offered. A tenant applies one by name and
     version with its values, then switches it on and off. No call takes a flow
     document. Flows written by customers are not supported in this stage: one
     process serves every tenant, and a hostile document still finds ways
@@ -75,10 +77,16 @@ info:
     `has()`, no function of lists, no `matches`, `indexOf`, `replace`, `split`
     or `join`, no `in` over data, and no list or map literal but the one
     beside `in`. Nothing loops over data, so the work of an expression is
-    bounded by its own length and the sizes of what it reads. This guards against an author's mistakes, not
-    against one who works around it. The platform pack's node specs are the
-    operator's too and are not held to these forms. The operator's own flows,
-    of tenants the API did not make, use the whole language.
+    bounded by its own length and the sizes of what it reads. This guards
+    against an author's mistakes, not against one who works around it.
+
+    The platform pack's nodes that a template can use (HTTP nodes that need no
+    approval and are safe to repeat) are held to the same forms: their
+    request, `idempotency_key`, `outputs.map`, `outputs.fail_when` and
+    `outputs.dry_run`. The service does not start otherwise, and names the
+    node file, the field and the expression. Other nodes and other packs, and
+    the operator's own flows (of tenants the API did not make), use the whole
+    language.
 
     A template is unreasonable, and the service then does not start, naming
     its file (and the expression, for a form), when it has YAML anchors or
@@ -96,7 +104,7 @@ info:
     |---|---|---|
     | Template file | 256 KiB | start refused |
     | Trigger payload, as compact JSON | 64 KiB | `413 payload_too_large`, nothing stored |
-    | Stops of the process while one run is at work | 3 | `run_abandoned` |
+    | Stops of the process while one run is at work at the same place | 3 | `run_abandoned` |
     | Vars of one template | 20 | start refused |
     | Widest `max_length` of a value | 4096 | start refused |
     | Widest `max_items` of a list value | 50 | start refused |
@@ -132,11 +140,16 @@ info:
     after a call has run.
 
     **A run that stops the process** is not run for ever. Each time the claim
-    of a run runs out (the process was killed or ran out of memory while at
-    work on it) is counted; at the third the run is failed
-    (`run_abandoned`) without its flow being read. A run that was only in
-    flight beside it each time is failed too. A stop by signal that drains is
-    not counted.
+    of a run runs out while the run is being worked on (the process was killed
+    or ran out of memory) is counted; at the third the run is failed
+    (`run_abandoned`) without its flow being read. The count goes back to zero
+    when a turn of the run ends having got further (a step ended, or an
+    attempt reported), and starts over when the run is found further on than
+    at the stop before. A turn that only waits for a retry does not clear it.
+    A run with a stop behind it is taken up only when no other such run is
+    being worked on, so that a run that only stood beside the one that stops
+    the process is counted once, not up to the limit. A stop by signal that
+    drains is not counted.
 
     **Storage** of a tenant is the live pages of its database, its run logs
     and its secrets; its rows in the shared jobs database are not counted. It
@@ -391,9 +404,10 @@ paths:
       description: |
         Those that started nothing too: a fire refused by the start rate or
         the storage quota is `skipped`, with the code as `reason`. A tenant
-        keeps 1000 fires.
+        keeps 1000 fires, all of which can be read, a page at a time.
       parameters:
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+        - { name: cursor, in: query, description: "`next_cursor` of the previous page; opaque", schema: { type: string } }
       responses:
         default: { $ref: "#/components/responses/Error" }
         "200":
@@ -402,8 +416,9 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [fires]
+                required: [fires, next_cursor]
                 properties:
+                  next_cursor: { type: [string, "null"], description: "null on the last page" }
                   fires: { type: array, items: { $ref: "#/components/schemas/Fire" } }
         "400": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
@@ -422,7 +437,8 @@ paths:
         and `trigger.payload`; else it is refused
         (`idempotency_key_reused`). What it leaves out is not compared, so
         the key alone returns the run. Keys are per tenant and flow, and are
-        forgotten when the run is purged.
+        forgotten when the run is purged. A repeat is answered whatever the
+        payload limit is by then: the limit bounds what starts a run.
       requestBody:
         required: true
         content:
