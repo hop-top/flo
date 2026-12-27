@@ -81,8 +81,10 @@ type Engine struct {
 	provision      sync.Mutex
 	purge          sync.Mutex // one purge at a time: each reads what the last left
 	ready          atomic.Bool
-	health         health
-	meter          meter
+	// suspect is held by the one run with a stop behind it that is at work.
+	suspect chan struct{}
+	health  health
+	meter   meter
 	// catalogs are the templates read, by pack.
 	catalogMu sync.Mutex
 	catalogs  map[string]catalog
@@ -100,7 +102,7 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 	if err := os.MkdirAll(cfg.Root, 0o750); err != nil {
 		return nil, core.Errorf(core.CodeInternal, "data root %s: %w", cfg.Root, err)
 	}
-	e := &Engine{Config: cfg}
+	e := &Engine{Config: cfg, suspect: make(chan struct{}, 1)}
 	if err := e.open(ctx); err != nil {
 		_ = e.Close(context.WithoutCancel(ctx))
 		return nil, err

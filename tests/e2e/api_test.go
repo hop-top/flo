@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -308,4 +309,155 @@ steps:
 		_, b := s.do("GET", "/v1/tenants/acme/runs/"+other, "")
 		return b["status"] == "succeeded"
 	})
+}
+
+// stoppable is a service over a platform whose answers the test decides, with
+// one template "flow" installed and active for the tenant.
+type stoppable struct {
+	t     *testing.T
+	e     *env
+	s     *service
+	mu    sync.Mutex
+	calls map[string]int
+}
+
+func newStoppable(t *testing.T, steps string, answer func(lead string, nth int, done <-chan struct{})) *stoppable {
+	t.Helper()
+	x := &stoppable{t: t, calls: map[string]int{}}
+	done := make(chan struct{})
+	platform := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Lead string }
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		x.mu.Lock()
+		x.calls[body.Lead]++
+		nth := x.calls[body.Lead]
+		x.mu.Unlock()
+		answer(body.Lead, nth, done)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(platform.Close)
+	t.Cleanup(func() { close(done) })
+	x.e = newEnv(t, "FLO_ENGINE_CLAIM_TTL=1s", "FLO_API_PACK=platform", "FLO_API_TOKEN="+apiToken,
+		"FLO_PACKS_PLATFORM_URL="+platform.URL)
+	x.e.installPack("platform")
+	templates := filepath.Join(x.e.root(), "packs", "platform", "templates")
+	if err := os.MkdirAll(templates, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(templates, "flow.yaml"), []byte("flow: flow\nversion: 1.0.0\nconcurrency: { max: 4 }\n"+steps), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	x.s = x.e.startAPI()
+	for _, c := range [][3]string{
+		{"PUT", "/v1/tenants/acme", ""},
+		{"PUT", "/v1/tenants/acme/secrets/brand_key", `{"value":"k"}`},
+		{"POST", "/v1/tenants/acme/flows", `{"template":"flow","version":"1.0.0"}`},
+		{"POST", "/v1/tenants/acme/flows/flow/activate", ""},
+	} {
+		if status, body := x.s.do(c[0], c[1], c[2]); status >= 300 {
+			t.Fatalf("%s %s = %d %v", c[0], c[1], status, body)
+		}
+	}
+	return x
+}
+
+func (x *stoppable) start(lead string) string {
+	x.t.Helper()
+	status, body := x.s.do("POST", "/v1/tenants/acme/flows/flow/runs", `{"idempotency_key":"`+lead+`","trigger":{"payload":{"lead":"`+lead+`"}}}`)
+	if status != 201 {
+		x.t.Fatalf("start = %d %v", status, body)
+	}
+	return body["run"].(map[string]any)["id"].(string)
+}
+
+// called waits until the platform was called n times for lead.
+func (x *stoppable) called(lead string, n int) {
+	x.t.Helper()
+	eventuallyWithin(x.t, 40*time.Second, fmt.Sprintf("call %d of %s", n, lead), func() bool {
+		x.mu.Lock()
+		defer x.mu.Unlock()
+		return x.calls[lead] >= n
+	})
+}
+
+// stop kills the service and starts it again, past the claim's life.
+func (x *stoppable) stop() {
+	x.s.kill()
+	time.Sleep(1500 * time.Millisecond)
+	x.s = x.e.startAPI()
+}
+
+func (x *stoppable) ended(run string) (status, code string) {
+	x.t.Helper()
+	var body map[string]any
+	eventuallyWithin(x.t, 60*time.Second, "the run to end", func() bool {
+		_, body = x.s.do("GET", "/v1/tenants/acme/runs/"+run, "")
+		return body["status"] == "succeeded" || body["status"] == "failed"
+	})
+	failure, _ := body["failure"].(map[string]any)
+	code, _ = failure["code"].(string)
+	status, _ = body["status"].(string)
+	return status, code
+}
+
+// A run that gets further between stops is not given up for their number.
+func TestStopsOfARunThatGetsFurtherAreNotAddedUp(t *testing.T) {
+	x := newStoppable(t, `steps:
+  - id: a
+    uses: platform/notify@1
+    with: { lead: "{{ trigger.lead }}-a" }
+    retry: { max_attempts: 10, backoff: 1s }
+  - id: b
+    uses: platform/notify@1
+    depends_on: [a]
+    with: { lead: "{{ trigger.lead }}-b" }
+    retry: { max_attempts: 10, backoff: 1s }
+`, func(lead string, nth int, done <-chan struct{}) {
+		if (lead == "l-a" && nth == 1) || (lead == "l-b" && nth <= 2) {
+			<-done
+		}
+	})
+	id := x.start("l")
+	x.called("l-a", 1)
+	x.stop()
+	x.called("l-b", 1) // a got through
+	x.stop()
+	x.called("l-b", 2)
+	x.stop()
+	if status, code := x.ended(id); status != "succeeded" {
+		t.Fatalf("run = %s %s", status, code)
+	}
+}
+
+// A run that was only at work beside the one that stops the process is not
+// given up for it.
+func TestRunBesideTheCulpritIsNotGivenUp(t *testing.T) {
+	x := newStoppable(t, `steps:
+  - id: a
+    uses: platform/notify@1
+    with: { lead: "{{ trigger.lead }}" }
+    retry: { max_attempts: 10, backoff: 1s }
+`, func(lead string, nth int, done <-chan struct{}) {
+		if lead == "bad" || nth == 1 {
+			<-done // held until the service is killed
+			return
+		}
+		select { // slow: still in flight when the other one stops the process
+		case <-done:
+		case <-time.After(3 * time.Second):
+		}
+	})
+	good, bad := x.start("good"), x.start("bad")
+	x.called("good", 1)
+	for n := 1; n <= 3; n++ {
+		x.called("bad", n) // the process stops as soon as this one is at work
+		x.stop()
+	}
+	if status, code := x.ended(bad); status != "failed" || code != "run_abandoned" {
+		t.Errorf("the culprit: %s %s", status, code)
+	}
+	if status, code := x.ended(good); status != "succeeded" {
+		t.Errorf("the other: %s %s", status, code)
+	}
 }

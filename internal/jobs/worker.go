@@ -291,8 +291,8 @@ func (w *Worker) wrap(hctx context.Context, h core.JobHandler) func(context.Cont
 		stop := w.heartbeat(kj.ID)
 		defer stop()
 		info := toInfo(&kj)
-		if err := w.q.db.QueryRowContext(hctx, `SELECT expired FROM flo_job_keys WHERE job_id = ?`, kj.ID).
-			Scan(&info.Expired); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		if err := w.q.db.QueryRowContext(hctx, `SELECT expired, reached FROM flo_job_keys WHERE job_id = ?`, kj.ID).
+			Scan(&info.Expired, &info.Reached); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return internal(err)
 		}
 		return h(hctx, info.Job)

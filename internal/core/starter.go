@@ -75,10 +75,6 @@ func (s *starter) Start(ctx context.Context, req StartRequest) (StartResult, err
 	if req.Trigger.Kind == "" {
 		req.Trigger.Kind, req.AnyKind = specrun.TriggerManual, true
 	}
-	// First: what is over its bound is neither read further nor stored.
-	if err := s.payload(req); err != nil {
-		return StartResult{}, err
-	}
 	if req.IdemKey != "" {
 		// Starts with one key take turns: the second must find the first's
 		// run, not lose to it for the group's slot.
@@ -103,6 +99,11 @@ func (s *starter) Start(ctx context.Context, req StartRequest) (StartResult, err
 		} else if ok {
 			return StartResult{Run: r}, nil
 		}
+	}
+	// Before anything evaluates it or is stored. A repeat of a key is past
+	// this: it starts nothing, whatever the bound is now.
+	if err := s.payload(req); err != nil {
+		return StartResult{}, err
 	}
 	// given is what the caller asked for: what a repeat is compared on.
 	given := req

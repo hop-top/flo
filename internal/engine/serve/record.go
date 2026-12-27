@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"sync"
+	"time"
 
 	"hop.top/flo/internal/check/eva"
 	"hop.top/flo/internal/core"
+	"hop.top/flo/internal/engine/run"
 	"hop.top/flo/internal/flowtest"
 	"hop.top/flo/internal/nodes/command"
 	"hop.top/flo/internal/nodes/dispatch"
@@ -49,43 +52,101 @@ type recSession struct {
 	meta runrec.Meta
 }
 
-// advance is the run.advance job handler: the executor's, with the recording
-// of a run started with --record around it.
+// advance is the run.advance job handler. A service tenant's run is watched,
+// as it shares the process with every other.
 func (e *Engine) advance(ctx context.Context, j core.Job) error {
 	var p core.RunAdvancePayload
-	if json.Unmarshal(j.Payload, &p) == nil {
-		if given, err := e.giveUp(ctx, j, p); given || err != nil {
+	if json.Unmarshal(j.Payload, &p) != nil {
+		return e.Executor.Handle(ctx, j)
+	}
+	_, service, err := e.Policy(p.Tenant)
+	if err != nil {
+		return err
+	}
+	if service {
+		return e.watched(ctx, j, p)
+	}
+	return e.turn(ctx, j, p)
+}
+
+// turn is the executor's handler, with the recording of a run started with
+// --record around it.
+func (e *Engine) turn(ctx context.Context, j core.Job, p core.RunAdvancePayload) error {
+	if r, err := e.Services.Runs.GetRun(ctx, p.Tenant, p.Run); err == nil && r.Record && !r.Status.Terminal() {
+		if s := e.beginRecording(ctx, r); s != nil {
+			err := e.Executor.Handle(context.WithValue(ctx, recKey{}, s), j)
+			e.endRecording(context.WithoutCancel(ctx), s)
 			return err
-		}
-		if run, err := e.Services.Runs.GetRun(ctx, p.Tenant, p.Run); err == nil && run.Record && !run.Status.Terminal() {
-			if s := e.beginRecording(ctx, run); s != nil {
-				err := e.Executor.Handle(context.WithValue(ctx, recKey{}, s), j)
-				e.endRecording(context.WithoutCancel(ctx), s)
-				return err
-			}
 		}
 	}
 	return e.Executor.Handle(ctx, j)
 }
 
-// MaxStops is how many times in its life a run of a service tenant may be at
-// work when the process stops: it is then failed instead.
+// MaxStops is how many times the process may stop while a run of a service
+// tenant is at work at one place: the run is then failed instead.
 const MaxStops = 3
 
-// giveUp fails a service tenant's run that was at work MaxStops times when a
-// claim on it ran out, so that it cannot stop the process again and again. A
-// run that was only in flight beside it each time is failed too: which of them
-// stopped the process is not known.
-func (e *Engine) giveUp(ctx context.Context, j core.Job, p core.RunAdvancePayload) (bool, error) {
-	if j.Expired < MaxStops {
-		return false, nil
+// suspectWait is how long a run that has a stop behind it waits for another
+// such run to be done.
+const suspectWait = time.Second
+
+// watched is the turn of a service tenant's run, which is failed once it has
+// stopped the process MaxStops times without getting further, so that it
+// cannot do so for ever.
+//
+// Which of the runs at work stopped the process is not known at the time. So
+// runs with a stop behind them are taken up one at a time, and one that is
+// waiting is not at work: a run that only stood beside the culprit counts
+// that stop once, and not the ones the culprit causes when it is taken up
+// alone.
+func (e *Engine) watched(ctx context.Context, j core.Job, p core.RunAdvancePayload) error {
+	stops, reached := j.Expired, j.Reached
+	if stops == 0 {
+		return e.turn(ctx, j, p)
 	}
-	if _, service, err := e.Policy(p.Tenant); err != nil || !service {
-		return false, err
+	select {
+	case e.suspect <- struct{}{}:
+		defer func() { <-e.suspect }()
+	default:
+		later := e.Config.Clock.Now().Add(suspectWait)
+		_, err := e.Queue.Enqueue(ctx, core.AdvanceJob(p.Tenant, p.Run, &later))
+		return err //nolint:wrapcheck // *core.Error
 	}
-	e.Config.Logger.Error("run given up", "tenant", p.Tenant, "run", string(p.Run), "stopped", j.Expired)
-	why := core.FailureOf(core.Errorf(core.CodeRunAbandoned, "the process stopped %d times while the run was at work", j.Expired))
-	return true, e.Executor.Abandon(ctx, p.Tenant, p.Run, why)
+	now, err := e.progress(ctx, p)
+	if err != nil {
+		return err
+	}
+	// Further than at the stop before: this one is at another place.
+	if stops > 1 && now > reached {
+		stops = 1
+	}
+	reached = now
+	// Kept before the turn: the process may not live to keep it after.
+	if err := e.Queue.SetStops(ctx, j.ID, stops, reached); err != nil {
+		return err //nolint:wrapcheck // *core.Error
+	}
+	if stops >= MaxStops {
+		e.Config.Logger.Error("run given up", "tenant", p.Tenant, "run", string(p.Run), "stops", stops)
+		why := core.FailureOf(core.Errorf(core.CodeRunAbandoned, "the process stopped %d times while the run was at work at the same place", stops))
+		return e.Executor.Abandon(ctx, p.Tenant, p.Run, why) //nolint:wrapcheck // *core.Error
+	}
+	err = e.turn(ctx, j, p)
+	// A turn that ends having got further clears the count; one that only
+	// waits (a retry) does not.
+	after := context.WithoutCancel(ctx)
+	if now, perr := e.progress(after, p); perr == nil && now > reached {
+		return errors.Join(err, e.Queue.SetStops(after, j.ID, 0, now))
+	}
+	return err
+}
+
+// progress is how far a run has got.
+func (e *Engine) progress(ctx context.Context, p core.RunAdvancePayload) (int, error) {
+	records, err := e.Services.Runs.ListSteps(ctx, p.Tenant, p.Run)
+	if err != nil {
+		return 0, err //nolint:wrapcheck // port error passes through
+	}
+	return run.Progress(records), nil
 }
 
 // beginRecording opens the recording of run, or takes up the one an earlier

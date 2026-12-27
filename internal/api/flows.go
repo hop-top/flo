@@ -20,6 +20,7 @@ const (
 	// flowPage is the default and the largest page of the flow list.
 	flowPage = 50
 	flowTag  = "f1:"
+	fireTag  = "e1:"
 )
 
 type versionView struct {
@@ -180,10 +181,14 @@ func (s *Server) listFires(ctx context.Context, r *http.Request, t core.TenantID
 		}
 		limit = n
 	}
+	before, err := decodePosition(fireTag, r.URL.Query().Get("cursor"))
+	if err != nil {
+		return 0, nil, err
+	}
 	if _, err := s.eng.Store.VersionsWithoutDocuments(ctx, t, name); err != nil {
 		return 0, nil, err //nolint:wrapcheck // *core.Error
 	}
-	fires, err := s.eng.Services.Triggers.ListFires(ctx, t, name, "", limit)
+	fires, next, err := s.eng.Store.PageFires(ctx, t, name, before, limit)
 	if err != nil {
 		return 0, nil, err //nolint:wrapcheck // *core.Error
 	}
@@ -191,7 +196,7 @@ func (s *Server) listFires(ctx context.Context, r *http.Request, t core.TenantID
 	for _, f := range fires {
 		out = append(out, fireView{At: f.At.UTC(), RecordedAt: f.RecordedAt.UTC(), Outcome: f.Outcome, Reason: f.Reason, Run: f.Run})
 	}
-	return http.StatusOK, map[string]any{"fires": out}, nil
+	return http.StatusOK, map[string]any{"fires": out, "next_cursor": encodePosition(fireTag, next)}, nil
 }
 
 type versionRef struct {

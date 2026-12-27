@@ -188,13 +188,10 @@ func (w formWalk) member(x celast.Expr) (kind, error) {
 // expanded ones. A refusal is an Error with CodeForm, naming the step, the
 // field and the expression.
 func CheckForms(f *spec.Flow, steps []spec.Step) error {
-	// No macro but has(), so what a macro would expand stays a call that
-	// the walk names.
-	parser, err := celgo.NewEnv(celgo.ClearMacros(), celgo.Macros(celgo.HasMacro))
+	c, err := newFormCheck()
 	if err != nil {
-		return fmt.Errorf("cel env: %w", err)
+		return err
 	}
-	c := &formCheck{parser: parser, known: map[string]bool{}}
 	for _, id := range collectStepIDs(steps, nil) {
 		c.known[id] = true
 	}
@@ -223,6 +220,31 @@ func CheckForms(f *spec.Flow, steps []spec.Step) error {
 		}
 	}
 	return c.errs.orNil()
+}
+
+// CheckExpressionForms holds one template, or with bare one expression
+// written without {{ }}, to the listed forms. field names it in the error.
+func CheckExpressionForms(field, text string, bare bool) error {
+	c, err := newFormCheck()
+	if err != nil {
+		return err
+	}
+	if bare {
+		c.expression("", field, text)
+	} else {
+		c.template("", field, text)
+	}
+	return c.errs.orNil()
+}
+
+func newFormCheck() (*formCheck, error) {
+	// No macro but has(), so what a macro would expand stays a call that
+	// the walk names.
+	parser, err := celgo.NewEnv(celgo.ClearMacros(), celgo.Macros(celgo.HasMacro))
+	if err != nil {
+		return nil, fmt.Errorf("cel env: %w", err)
+	}
+	return &formCheck{parser: parser, known: map[string]bool{}}, nil
 }
 
 type formCheck struct {

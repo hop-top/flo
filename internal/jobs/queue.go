@@ -76,10 +76,12 @@ CREATE INDEX IF NOT EXISTS flo_job_keys_job ON flo_job_keys (job_id);
 // rerunSchema adds when a flagged rerun is due.
 const rerunSchema = `ALTER TABLE flo_job_keys ADD COLUMN rerun_at INTEGER NOT NULL DEFAULT 0;`
 
-// expiredSchema counts the claims under a key that ran out: the process
-// stopped while at work on it. The count stays with the key from one
-// job to the next: a run's turns end between two stops (a retry's wait).
-const expiredSchema = `ALTER TABLE flo_job_keys ADD COLUMN expired INTEGER NOT NULL DEFAULT 0;`
+// expiredSchema keeps, by key, what tells a run that stops the process: how
+// many times its claim ran out, and how far it had got at the last of them.
+// They stay with the key from one job to the next: a run's turns end between
+// two stops (a retry's wait).
+const expiredSchema = `ALTER TABLE flo_job_keys ADD COLUMN expired INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE flo_job_keys ADD COLUMN reached INTEGER NOT NULL DEFAULT -1;`
 
 // Open opens (creating) the jobs database at path.
 func Open(path string, opts Options) (*Queue, error) {
@@ -433,4 +435,12 @@ func (q *Queue) afterSettle(ctx context.Context, j *job.Job) {
 		spec.At = &due
 	}
 	_, _ = q.Enqueue(ctx, spec) // reserve sees the finished job and takes the key over, clearing the flag
+}
+
+// SetStops keeps what the job's key counts: the stops, and how far the work
+// had got at the last of them. A claim that runs out adds a stop.
+func (q *Queue) SetStops(ctx context.Context, id core.JobID, expired, reached int) error {
+	_, err := q.db.ExecContext(ctx, `UPDATE flo_job_keys SET expired = ?, reached = ? WHERE job_id = ?`,
+		expired, reached, string(id))
+	return internal(err)
 }

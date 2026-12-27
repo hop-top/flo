@@ -113,6 +113,10 @@ func (e *Engine) readTemplates(pack string) (*Templates, error) {
 	if root == "" {
 		return out, nil
 	}
+	// Whatever a template says, the nodes it reaches read outside data too.
+	if err := e.checkNodes(pack); err != nil {
+		return nil, err
+	}
 	dir := filepath.Join(root, TemplatesDir)
 	ents, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -134,6 +138,30 @@ func (e *Engine) readTemplates(pack string) (*Templates, error) {
 		return nil, errors.Join(errs...)
 	}
 	return out, nil
+}
+
+// checkNodes holds the nodes of the platform pack that a service tenant's
+// flow can reach to the forms of its templates. Nodes no such flow can use,
+// and other packs', keep the whole language.
+func (e *Engine) checkNodes(pack string) error {
+	policy := restrict.Policy{Pack: pack, Profile: e.Config.Engine}
+	var errs []error
+	for _, lp := range e.Nodes.Packs.Loaded {
+		if lp.Pack.Pack != pack {
+			continue
+		}
+		for _, n := range lp.Entries() {
+			if policy.Node(n.Spec, string(node.LayerPack), pack) != nil {
+				continue
+			}
+			for _, x := range n.Spec.Expressions() {
+				if err := cel.CheckExpressionForms(x.Field, x.Text, x.Bare); err != nil {
+					errs = append(errs, core.Errorf(core.CodeUsage, "pack %s: node file %s: %w", pack, n.Source.Path, err))
+				}
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (e *Engine) readTemplate(pack, path string, into *Templates) error {

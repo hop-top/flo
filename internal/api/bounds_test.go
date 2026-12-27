@@ -27,6 +27,64 @@ func form(field, expr string) string {
 	return "flow: s\nversion: 1.0.0\nsteps:\n" + step
 }
 
+// The nodes a service tenant's flow can reach are held to the same forms.
+func TestPackNodeFormsAreChecked(t *testing.T) {
+	node := func(name, extra string) string {
+		return "node: platform/" + name + "@1\nkind: http\nrequest: { method: POST, url: \"{{ config.platform.url }}/x\", json: { a: \"{{ in.a }}\" } }\n" +
+			"inputs: { a: { type: string } }\n" + extra + "side_effect: read\nprivacy: local\ncapabilities: [lead.read]\n"
+	}
+	outputs := "outputs: { from: body, schema: {} }\n"
+	for name, c := range map[string]struct{ node, expr string }{
+		"map":       {node("n", "outputs: { from: body, schema: {}, map: '{{ out.ids.map(i, out.ids.reverse()).size() }}' }\n"), "out.ids.map(i, out.ids.reverse()).size()"},
+		"bare map":  {node("n", "outputs: { from: body, schema: {}, map: 'out.ids.reverse()' }\n"), "out.ids.reverse()"},
+		"fail_when": {node("n", "outputs: { from: body, schema: {}, fail_when: 'out.s.matches(\"a\")' }\n"), "out.s.matches"},
+		"request":   {strings.Replace(node("n", outputs), "{{ in.a }}", "{{ in.a.split('/') }}", 1), "in.a.split"},
+		"key":       {strings.Replace(node("n", outputs+"idempotency_key: \"{{ in.a.replace('a', 'b') }}\"\n"), "side_effect: read", "side_effect: write-shared", 1), "in.a.replace"},
+		"dry_run":   {node("n", "outputs: { from: body, schema: {}, dry_run: { b: '{{ in.a.indexOf(\"a\") }}' } }\n"), "in.a.indexOf"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := openPack(t, c.node)
+			if err == nil || !strings.Contains(err.Error(), "bad.yaml") || !strings.Contains(err.Error(), c.expr) {
+				t.Fatalf("%v", err)
+			}
+		})
+	}
+	if err := openPack(t, node("n", "outputs: { from: body, schema: {}, map: '{{ out.a + \"x\" }}', fail_when: 'has(out.error)' }\n")); err != nil {
+		t.Fatal(err)
+	}
+	// a node no service flow can reach keeps the whole language
+	command := "node: platform/n@1\nkind: command\nargv: [echo, \"{{ in.a.split(',') }}\"]\ninputs: { a: { type: string } }\noutputs: { schema: {} }\ncapabilities: [lead.read]\nside_effect: read\nprivacy: local\n"
+	if err := openPack(t, command); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// openPack is what `flo api serve` does before it serves, with this node
+// added to the platform pack as nodes/bad.yaml.
+func openPack(t *testing.T, node string) error {
+	t.Helper()
+	root := t.TempDir()
+	pack := filepath.Join(root, "packs", "platform")
+	if err := os.CopyFS(pack, os.DirFS(filepath.Join("..", "..", "testdata", "packs", "platform"))); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := os.ReadFile(filepath.Join(pack, "pack.yaml")) //nolint:gosec // the test's own copy
+	if err != nil {
+		t.Fatal(err)
+	}
+	for file, body := range map[string]string{"pack.yaml": string(manifest) + "  - nodes/bad.yaml\n", "nodes/bad.yaml": node} {
+		if err := os.WriteFile(filepath.Join(pack, filepath.FromSlash(file)), []byte(body), 0o600); err != nil { //nolint:gosec // the test's own copy
+			t.Fatal(err)
+		}
+	}
+	eng, err := serve.Open(context.Background(), serve.Config{Root: root, NoSync: true, Platform: "platform", ActivationGate: serve.GateValidated})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = eng.Close(context.Background()) }()
+	return eng.CheckPlatform()
+}
+
 // A template uses a short list of forms; what could make outside data cost
 // more than its size is refused at start, naming the file and the expression.
 func TestTemplateFormsAreRefused(t *testing.T) {
@@ -277,5 +335,58 @@ func TestRefusedScheduledRunIsTold(t *testing.T) {
 				t.Errorf("unknown flow: %d %s", y.Status, y.Raw)
 			}
 		})
+	}
+}
+
+// A repeat of a key answers its run, whatever the payload bound is now.
+func TestRepeatIsAnsweredOverTheBound(t *testing.T) {
+	r := templates(t, greet)
+	base := r.tenant("acme")
+	r.want(201, "POST", base+"/flows", use("greet", map[string]any{"count": 1}))
+	r.want(200, "POST", base+"/flows/greet/activate", nil)
+	first := r.want(201, "POST", base+"/flows/greet/runs", start("k", pad(1000)))
+	r.eng.Config.MaxPayload = 100 // the operator lowers it
+	again := r.want(200, "POST", base+"/flows/greet/runs", start("k", pad(1000)))
+	if again.str("run", "id") != first.str("run", "id") {
+		t.Fatalf("repeat: %s", again.Raw)
+	}
+	if x := r.do("POST", base+"/flows/greet/runs", start("new", pad(1000))); x.Status != 413 {
+		t.Fatalf("a new start: %d %s", x.Status, x.Raw)
+	}
+}
+
+// Every fire that is kept can be read, a page at a time.
+func TestFiresAreListedInPages(t *testing.T) {
+	r := templates(t, daily("FREQ=DAILY", ""))
+	base := r.tenant("acme")
+	r.want(201, "POST", base+"/flows", use("s", nil))
+	ctx := context.Background()
+	at := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := range 230 {
+		f := core.Fire{Tenant: "acme", Flow: "s", Trigger: "trg", Key: pad(i + 1), At: at.Add(time.Duration(i) * time.Hour), Outcome: core.FireSkipped, RecordedAt: at}
+		if err := r.eng.Services.Triggers.RecordFire(ctx, f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seen := map[string]bool{}
+	path := base + "/flows/s/fires?limit=100"
+	for pages := 0; path != ""; pages++ {
+		if pages > 3 {
+			t.Fatal("pages without end")
+		}
+		x := r.want(200, "GET", path, nil)
+		for i := range x.list("fires") {
+			seen[x.str("fires", i, "at")] = true
+		}
+		path = ""
+		if c := x.str("next_cursor"); c != "" {
+			path = base + "/flows/s/fires?limit=100&cursor=" + c
+		}
+	}
+	if len(seen) != 230 {
+		t.Fatalf("%d fires read", len(seen))
+	}
+	if x := r.want(400, "GET", base+"/flows/s/fires?cursor=zz", nil); x.code() != "usage" {
+		t.Errorf("bad cursor: %s", x.Raw)
 	}
 }
