@@ -378,6 +378,28 @@ func (u *unit) backoff(n int) time.Duration {
 
 var defaultBackoff = job.BackoffStrategy{Initial: time.Second, Max: time.Minute, Factor: 2}
 
+// interrupted is the failure of an attempt that was in flight when the
+// engine stopped.
+const interrupted = "attempt interrupted before it reported"
+
+// Progress counts what a run has got done: the step and element records that
+// ended, and the attempts that reported. A run that stops the engine at the
+// same place every time never counts higher there.
+func Progress(records []core.StepRun) int {
+	n := 0
+	for _, r := range records {
+		if r.Status.Terminal() {
+			n++
+		}
+		for _, a := range r.Attempts {
+			if a.Failure == nil || a.Failure.Message != interrupted {
+				n++
+			}
+		}
+	}
+	return n
+}
+
 type verdict int
 
 const (
@@ -411,7 +433,7 @@ func (u *unit) attempts(ctx context.Context, inv core.Invocation, resume *core.R
 	var pending *attemptFail
 	if rec.Status == core.StepRunning { // an attempt was in flight when the engine stopped
 		pending = &attemptFail{
-			err:    core.New(core.CodeInternal, "attempt interrupted before it reported").WithTransience(core.TransienceTransient),
+			err:    core.New(core.CodeInternal, interrupted).WithTransience(core.TransienceTransient),
 			effect: core.EffectUnknown,
 		}
 		rec.Attempts = append(rec.Attempts, core.Attempt{

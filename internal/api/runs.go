@@ -168,15 +168,17 @@ func (s *Server) startRun(ctx context.Context, r *http.Request, t core.TenantID)
 	return status, out, nil
 }
 
-func encodeCursor(seq int64) *string {
+// encodePosition is the cursor of a list read by insertion number; nil on the
+// last page. tag keeps the cursor of one list out of another.
+func encodePosition(tag string, seq int64) *string {
 	if seq == 0 {
 		return nil
 	}
-	c := base64.RawURLEncoding.EncodeToString([]byte(cursorTag + strconv.FormatInt(seq, 10)))
+	c := base64.RawURLEncoding.EncodeToString([]byte(tag + strconv.FormatInt(seq, 10)))
 	return &c
 }
 
-func decodeCursor(c string) (int64, error) {
+func decodePosition(tag, c string) (int64, error) {
 	bad := core.New(core.CodeUsage, "cursor: not a cursor of this API")
 	if c == "" {
 		return 0, nil
@@ -185,7 +187,7 @@ func decodeCursor(c string) (int64, error) {
 	if err != nil {
 		return 0, bad
 	}
-	rest, ok := strings.CutPrefix(string(b), cursorTag)
+	rest, ok := strings.CutPrefix(string(b), tag)
 	n, err := strconv.ParseInt(rest, 10, 64)
 	if !ok || err != nil || n < 1 {
 		return 0, bad
@@ -211,7 +213,7 @@ func (s *Server) listRuns(ctx context.Context, r *http.Request, t core.TenantID)
 		}
 		f.Limit = n
 	}
-	before, err := decodeCursor(q.Get("cursor"))
+	before, err := decodePosition(cursorTag, q.Get("cursor"))
 	if err != nil {
 		return 0, nil, err
 	}
@@ -223,7 +225,7 @@ func (s *Server) listRuns(ctx context.Context, r *http.Request, t core.TenantID)
 	for _, run := range runs {
 		out = append(out, viewRun(run))
 	}
-	return http.StatusOK, map[string]any{"runs": out, "next_cursor": encodeCursor(next)}, nil
+	return http.StatusOK, map[string]any{"runs": out, "next_cursor": encodePosition(cursorTag, next)}, nil
 }
 
 func runID(r *http.Request) (core.RunID, error) {

@@ -343,8 +343,9 @@ type Job struct {
 	Attempt     int    // 1-based
 	ScheduledAt time.Time
 	// Expired is how many claims under the job's key ran out: the process
-	// stopped while at work on it.
-	Expired int
+	// stopped while the job was claimed. Reached is how far the work had got
+	// at the last of them, -1 before any.
+	Expired, Reached int
 }
 
 // JobInfo is a job and its status.

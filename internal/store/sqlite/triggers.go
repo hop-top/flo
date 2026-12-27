@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math"
 	"time"
 
 	"hop.top/flo/internal/access/restrict"
@@ -161,6 +162,41 @@ func (s *TriggerStore) ListFires(ctx context.Context, tenant core.TenantID, flow
 		limit = defaultListLimit
 	}
 	return queryDocs(ctx, q, "fires", where, args, "seq DESC", limit, decFire)
+}
+
+// PageFires is one page of a flow's fires, newest first, after the position
+// before (0: from the newest). next is the position of the following page, 0
+// on the last. Positions are insertion numbers, never reused.
+func (s *Store) PageFires(ctx context.Context, tenant core.TenantID, flow string, before int64, limit int) (fires []core.Fire, next int64, err error) {
+	q, err := s.read(ctx, tenant)
+	if err != nil {
+		return nil, 0, err
+	}
+	if before <= 0 {
+		before = math.MaxInt64
+	}
+	rows, err := q.QueryContext(ctx, `SELECT seq, doc FROM fires WHERE flow = ? AND seq < ? ORDER BY seq DESC LIMIT ?`, flow, before, limit+1)
+	if err != nil {
+		return nil, 0, internal(err)
+	}
+	defer rows.Close() //nolint:errcheck // read-only cursor
+	var last int64
+	for rows.Next() {
+		var seq int64
+		var doc string
+		if err := rows.Scan(&seq, &doc); err != nil {
+			return nil, 0, internal(err)
+		}
+		if len(fires) == limit {
+			return fires, last, nil
+		}
+		f, err := decFire(doc)
+		if err != nil {
+			return nil, 0, err
+		}
+		fires, last = append(fires, f), seq
+	}
+	return fires, 0, internal(rows.Err())
 }
 
 func decPlanned(doc string) (core.PlannedFire, error) {

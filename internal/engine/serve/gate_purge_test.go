@@ -3,8 +3,10 @@ package serve
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,7 +30,7 @@ func purgeEngine(t *testing.T) *Engine {
 	if err := os.MkdirAll(templates, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	for name, body := range map[string]string{"f.yaml": kept, "s.yaml": scheduled, "v.yaml": valued, "r.yaml": required} {
+	for name, body := range map[string]string{"f.yaml": kept, "s.yaml": scheduled, "v.yaml": valued, "r.yaml": required, "f2.yaml": strings.Replace(kept, "1.0.0", "2.0.0", 1)} {
 		if err := os.WriteFile(filepath.Join(templates, name), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -476,3 +478,59 @@ func TestOperatorTestsAFlowWithARequiredValue(t *testing.T) {
 }
 
 const required = "flow: r\nversion: 1.0.0\nx-values: { who: { max_length: 8 } }\nvars: { who: { type: string, required: true } }\nsteps:\n  - id: a\n    uses: platform/notify@1\n    with: { lead: \"{{ vars.who }}\" }\n"
+
+// The operator's own runs are never given up, however often the process
+// stopped while they were at work.
+func TestOperatorRunIsNotGivenUp(t *testing.T) {
+	e := purgeEngine(t)
+	ctx := context.Background()
+	if _, err := e.Flows.Apply(ctx, core.DefaultTenant, e.Config.Engine, Source{File: "flow.yaml", Data: []byte(kept)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Flows.SetState(ctx, core.DefaultTenant, e.Config.Engine, "f", "", core.FlowActive); err != nil {
+		t.Fatal(err)
+	}
+	res, err := e.Services.Starter.Start(ctx, core.StartRequest{Tenant: core.DefaultTenant, Flow: "f", StartedBy: e.Config.Engine})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(core.RunAdvancePayload{Tenant: core.DefaultTenant, Run: res.Run.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.advance(ctx, core.Job{ID: "job", Tenant: core.DefaultTenant, Payload: payload, Expired: 9}); err != nil {
+		t.Fatal(err)
+	}
+	run, err := e.Services.Runs.GetRun(ctx, core.DefaultTenant, res.Run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Failure != nil && run.Failure.Code == core.CodeRunAbandoned {
+		t.Fatalf("run given up: %s", run.Failure.Message)
+	}
+}
+
+// What `flo flow apply` gives a service tenant is what was applied last.
+func TestFlowApplyMarksTheVersionAppliedLast(t *testing.T) {
+	e := purgeEngine(t)
+	ctx := context.Background()
+	if _, err := e.ProvisionTenant(ctx, "acme"); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []string{"1.0.0", "2.0.0"} {
+		if _, err := e.ApplyTemplate(ctx, "acme", "f", v, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old, err := e.Flows.Apply(ctx, "acme", e.Config.Engine, Source{File: "flow.yaml", Data: []byte(kept)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := e.Flows.SetState(ctx, "acme", e.Config.Engine, "f", "", core.FlowActive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Version.Hash != old.Version.Hash || got.Version.Version != "1.0.0" {
+		t.Fatalf("activated %s", got.Version.Version)
+	}
+}
