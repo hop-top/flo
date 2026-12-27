@@ -52,6 +52,9 @@ func (e *Engine) ProvisionTenant(ctx context.Context, t core.TenantID) (Provisio
 	if err := e.syncService(ctx, t, caps); err != nil {
 		return ProvisionResult{}, err
 	}
+	if !exists {
+		e.gates.made(t)
+	}
 	return ProvisionResult{Created: !exists, Capabilities: caps}, nil
 }
 
@@ -146,10 +149,14 @@ func (e *Engine) DeleteSecret(ctx context.Context, t core.TenantID, name string)
 // PurgeTenant removes a service tenant and all of it: flows, runs, logs,
 // jobs, secrets and files. Steps in flight are interrupted. Purging a tenant
 // that is not there does nothing; one the service did not create is refused.
-func (e *Engine) PurgeTenant(ctx context.Context, t core.TenantID) error {
+// A purge takes the tenant that was there when it was asked for: one made
+// under the name since, after another purge, is left alone.
+func (e *Engine) PurgeTenant(ctx context.Context, t core.TenantID) (err error) {
 	if err := core.RequireTenant(t); err != nil {
 		return err //nolint:wrapcheck // *core.Error
 	}
+	asked := e.gates.incarnation(t)
+	e.at("purge asked", t)
 	reg := e.Store.Registry()
 	_, marked, err := reg.Service(t)
 	if err != nil {
@@ -161,26 +168,44 @@ func (e *Engine) PurgeTenant(ctx context.Context, t core.TenantID) error {
 		}
 		return nil
 	}
+	e.at("purge found", t)
 	// The tenant's own work ends before the lock every purge takes: a slow
 	// step of one tenant does not hold up the removal of another.
-	done := e.gates.close(t)
-	defer done()
+	done, ok := e.gates.close(t, asked)
+	if !ok {
+		return nil // another purge removed it
+	}
+	removed := false
+	defer func() { done(removed) }()
+	e.at("purge closed", t)
 	e.purge.Lock()
 	defer e.purge.Unlock()
-	if _, marked, err = reg.Service(t); err != nil || !marked {
-		return err //nolint:wrapcheck // *core.Error; else another purge did it
-	}
+	e.at("purge queue", t)
 	if err := e.Queue.DeleteTenant(ctx, t); err != nil {
 		return err //nolint:wrapcheck // *core.Error
 	}
+	e.at("purge secrets", t)
 	// The secrets directory of the tenant, whatever profile wrote into it.
 	if err := os.RemoveAll(filepath.Join(e.secretsDir(), string(t))); err != nil {
 		return core.Wrap(core.CodeInternal, err)
 	}
+	e.at("purge database", t)
 	if err := e.Store.Drop(t); err != nil {
 		return core.Wrap(core.CodeInternal, err)
 	}
-	return reg.Remove(t) //nolint:wrapcheck // *core.Error
+	e.at("purge files", t)
+	if err := reg.Remove(t); err != nil {
+		return err //nolint:wrapcheck // *core.Error
+	}
+	removed = true
+	return nil
+}
+
+// at is where a test holds up a step of the engine.
+func (e *Engine) at(point string, t core.TenantID) {
+	if e.hold != nil {
+		e.hold(point, t)
+	}
 }
 
 // SecretsDir is where a data root keeps the secrets of service tenants, one
@@ -274,28 +299,36 @@ func (e *Engine) Use(ctx context.Context, t core.TenantID) (context.Context, fun
 	return e.gates.use(ctx, t)
 }
 
-// gates keeps a purge and the work of one tenant apart.
+// gates keeps a purge and the work of one tenant apart. A tenant has one gate
+// for the life of the process, whatever is removed and made again under its
+// name.
 type gates struct {
 	mu sync.Mutex
 	m  map[core.TenantID]*gate
 }
 
 type gate struct {
-	sync.RWMutex
-	closed context.Context
-	close  context.CancelFunc
+	// work is held shared by the tenant's work and alone by its purge.
+	work sync.RWMutex
+	// purging lets one purge of the tenant at a time at the gate.
+	purging sync.Mutex
+	// life ends when a purge starts; the purge opens a new one. It and
+	// incarnation are guarded by gates.mu.
+	life context.Context
+	end  context.CancelFunc
+	// incarnation counts the tenants of this name: made or removed.
+	incarnation uint64
 }
 
+// of is the gate of t; g.mu is held.
 func (g *gates) of(t core.TenantID) *gate {
-	g.mu.Lock()
-	defer g.mu.Unlock()
 	if g.m == nil {
 		g.m = map[core.TenantID]*gate{}
 	}
 	x := g.m[t]
 	if x == nil {
 		x = &gate{}
-		x.closed, x.close = context.WithCancel(context.Background())
+		x.life, x.end = context.WithCancel(context.Background())
 		g.m[t] = x
 	}
 	return x
@@ -306,38 +339,76 @@ func purging(t core.TenantID) error {
 }
 
 func (g *gates) use(ctx context.Context, t core.TenantID) (context.Context, func(), error) {
+	g.mu.Lock()
 	x := g.of(t)
-	if x.closed.Err() != nil {
+	life := x.life
+	g.mu.Unlock()
+	if life.Err() != nil {
 		return ctx, nil, purging(t)
 	}
-	x.RLock()
-	if x.closed.Err() != nil {
-		x.RUnlock()
+	x.work.RLock()
+	// The wait may have been a purge: the work was for what it removed.
+	g.mu.Lock()
+	same := x.life == life && life.Err() == nil
+	g.mu.Unlock()
+	if !same {
+		x.work.RUnlock()
 		return ctx, nil, purging(t)
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(x.closed, cancel)
+	stop := context.AfterFunc(life, cancel)
 	return ctx, func() {
 		stop()
 		cancel()
-		x.RUnlock()
+		x.work.RUnlock()
 	}, nil
 }
 
+// incarnation is which tenant of its name t is now.
+func (g *gates) incarnation(t core.TenantID) uint64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if x := g.m[t]; x != nil {
+		return x.incarnation
+	}
+	return 0
+}
+
+// made records that a tenant was made under the name.
+func (g *gates) made(t core.TenantID) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.of(t).incarnation++
+}
+
 // close stops the tenant's work, waits for it and keeps new work out until
-// done is called.
-func (g *gates) close(t core.TenantID) (done func()) {
+// done is called, telling whether the tenant was removed. ok is false, and
+// nothing is stopped, when the tenant of that incarnation is no more: a
+// purge asked for it does not take what was made since.
+func (g *gates) close(t core.TenantID, incarnation uint64) (done func(removed bool), ok bool) {
+	g.mu.Lock()
 	x := g.of(t)
-	x.close()
-	x.Lock()
-	return func() {
+	g.mu.Unlock()
+	x.purging.Lock()
+	g.mu.Lock()
+	if x.incarnation != incarnation {
+		g.mu.Unlock()
+		x.purging.Unlock()
+		return nil, false
+	}
+	x.end()
+	g.mu.Unlock()
+	x.work.Lock()
+	return func(removed bool) {
 		g.mu.Lock()
-		if g.m[t] == x {
-			delete(g.m, t)
+		x.life, x.end = context.WithCancel(context.Background())
+		if removed {
+			x.incarnation++
 		}
 		g.mu.Unlock()
-		x.Unlock()
-	}
+		x.work.Unlock()
+		x.purging.Unlock()
+	}, true
 }
 
 // gatedWorker runs every job inside its tenant's gate, and drops the jobs of

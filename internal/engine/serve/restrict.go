@@ -91,7 +91,14 @@ func violation(vs []restrict.Violation) error {
 	if v.Step != "" {
 		msg = "step " + v.Step + ": " + msg
 	}
-	out := core.New(core.CodeFlowRestricted, msg)
+	code := core.CodeFlowRestricted
+	switch {
+	case v.Code != "":
+		code = v.Code
+	case v.Invalid:
+		code = core.CodeInvalidFlow
+	}
+	out := core.New(code, msg)
 	if v.Step != "" {
 		out = out.WithDetail("step", v.Step)
 	}

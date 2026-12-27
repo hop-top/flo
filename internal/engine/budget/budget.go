@@ -83,6 +83,14 @@ func (m *Meter) Child(scope string, limits specrun.Budget) *Meter {
 	return &Meter{clock: m.clock, limits: limits, scope: scope, parent: m, since: m.clock.Now(), running: true}
 }
 
+// Seed sets what a child has already used, without charging its parent: the
+// spend of a step's earlier attempts, which the run has counted.
+func (m *Meter) Seed(u core.Usage) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.used = u
+}
+
 // Usage returns what has been used so far, time included.
 func (m *Meter) Usage() core.Usage {
 	m.mu.Lock()

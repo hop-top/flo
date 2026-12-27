@@ -42,6 +42,7 @@ func (t *turn) newUnit(sp *stepPlan) *unit {
 	}
 	if !sp.set.Budget.IsZero() {
 		u.meter = t.meter.Child(sp.step.ID, sp.set.Budget)
+		u.meter.Seed(t.spent(sp.step.ID))
 	}
 	switch {
 	case sp.set.RunAs != "":
@@ -50,6 +51,24 @@ func (t *turn) newUnit(sp *stepPlan) *unit {
 		u.runAs = t.run.RunAs
 	default:
 		u.runAs = t.run.StartedBy
+	}
+	return u
+}
+
+// spent is what the attempts on record of a step have used, its elements'
+// included.
+func (t *turn) spent(id string) core.Usage {
+	var u core.Usage
+	add := func(r core.StepRun) {
+		for _, a := range r.Attempts {
+			u = u.Add(core.Usage{Cost: a.Cost, Calls: max(a.Calls, 1), Active: max(a.FinishedAt.Sub(a.StartedAt), 0)})
+		}
+	}
+	if r, ok := t.recs[id]; ok {
+		add(r)
+	}
+	for _, r := range t.elems[id] {
+		add(r)
 	}
 	return u
 }
@@ -456,7 +475,7 @@ func (u *unit) attempts(ctx context.Context, inv core.Invocation, resume *core.R
 		if ex := u.meter.Charge(res.Cost, res.BillableCalls()); ex != nil {
 			u.t.noteBudget(ctx, ex)
 		}
-		at := core.Attempt{N: n, StartedAt: started, FinishedAt: finished, Outcome: res.Outcome, Effect: res.Effect, Cost: res.Cost}
+		at := core.Attempt{N: n, StartedAt: started, FinishedAt: finished, Outcome: res.Outcome, Effect: res.Effect, Cost: res.Cost, Calls: res.BillableCalls()}
 		rec.Cost = rec.Cost.Add(res.Cost)
 		rec.Raw, rec.Truncated, rec.Plan = res.Raw, res.Truncated, res.Plan
 		if err := u.t.hold(res.Raw, res.Output); err != nil {
@@ -678,6 +697,9 @@ func (t *turn) stage(ctx context.Context, sp *stepPlan, act cel.Activation, out 
 		nv, err := core.NormalizeJSON(v)
 		if err != nil {
 			return core.Wrap(core.CodeInternal, err)
+		}
+		if err := t.hold(nv); err != nil {
+			return err
 		}
 		if err := t.e.d.State.Stage(ctx, t.run.Tenant, t.run.ID, k, nv); err != nil {
 			return err //nolint:wrapcheck // port error passes through

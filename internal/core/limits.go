@@ -21,8 +21,14 @@ type RunLimits struct {
 	// and element records of one run.
 	MaxItems   int
 	MaxRecords int
-	// MaxRunBytes is the most bytes of step inputs and outputs one run holds.
+	// MaxRunBytes is the most bytes one run holds: step inputs, outputs, raw
+	// responses and element items, returns, state writes and its state
+	// snapshot, together.
 	MaxRunBytes int
+	// MaxStateKeys and MaxStateBytes bound the stored state of one flow over
+	// all its runs.
+	MaxStateKeys  int
+	MaxStateBytes int
 	// MaxParallel bounds the attempts in flight in one run.
 	MaxParallel int
 	// YieldRetries gives the worker back during the wait before a retry: the

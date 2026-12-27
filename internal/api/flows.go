@@ -13,7 +13,6 @@ import (
 	"hop.top/flo/internal/core"
 	"hop.top/flo/internal/engine/serve"
 	"hop.top/flo/spec"
-	"hop.top/flo/spec/cel"
 	specrun "hop.top/flo/spec/run"
 )
 
@@ -58,7 +57,7 @@ func (s *Server) applyFlow(ctx context.Context, r *http.Request, t core.TenantID
 	}
 	// A single document: no bundle, so nothing is read from the server's disk.
 	src := serve.Source{File: "flow.yaml", Data: []byte(in.Document)}
-	if f, err := cel.ParseFlow(bytes.NewReader(src.Data), src.File); err == nil && len(f.Name) > maxFlowName {
+	if f, err := spec.ParseFlow(bytes.NewReader(src.Data), src.File); err == nil && len(f.Name) > maxFlowName {
 		return 0, nil, core.Errorf(core.CodeUsage, "flow name: at most %d characters", maxFlowName)
 	}
 	res, err := s.eng.Flows.Apply(ctx, t, s.eng.Config.Engine, src)
@@ -89,7 +88,7 @@ func flow(name string, vs []core.FlowVersion) flowView {
 		v := viewVersion(shown)
 		out.Live, out.State = &v, string(shown.State)
 	}
-	f, err := cel.ParseFlow(bytes.NewReader(shown.Source), name+".yaml")
+	f, err := spec.ParseFlow(bytes.NewReader(shown.Source), name+".yaml")
 	if err != nil {
 		return out // a stored version that no longer parses has no parts to show
 	}
@@ -230,4 +229,8 @@ func (s *Server) setState(ctx context.Context, r *http.Request, t core.TenantID,
 		return 0, nil, err
 	}
 	return http.StatusOK, map[string]any{"flow": v, "changed": res.Changed}, nil
+}
+
+func (s *Server) deleteFlow(ctx context.Context, r *http.Request, t core.TenantID) (int, any, error) {
+	return http.StatusNoContent, nil, s.eng.Flows.Delete(ctx, t, r.PathValue("flow"))
 }

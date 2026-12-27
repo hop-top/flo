@@ -135,7 +135,7 @@ var attempts = map[string]string{
 	"exec after an action": "steps:\n" + okStep + execStep,
 	"exec in a repeat":     "steps:\n  - id: r\n    repeat: 2\n    steps:\n      - id: x\n        kind: exec\n        exec: { argv: [echo, hi] }\n",
 	"command node":         "steps:\n" + shellStep,
-	"command for_each":     "steps:\n  - id: x\n    uses: platform/shell@1\n    for_each: \"{{ [1, 2] }}\"\n",
+	"command for_each":     "steps:\n  - id: x\n    uses: platform/shell@1\n    for_each: \"{{ trigger.items }}\"\n",
 	"command in a repeat":  "steps:\n  - id: r\n    repeat: 2\n    steps:\n      - id: x\n        uses: platform/shell@1\n",
 	"skipped command":      "steps:\n  - id: x\n    uses: platform/shell@1\n    when: \"false\"\n",
 	"another pack's node":  "steps:\n  - id: x\n    uses: inbox/list@1\n",
@@ -204,8 +204,9 @@ func TestRestrictedAtApply(t *testing.T) {
 	}
 }
 
-// run puts a version on record without any check, as a version applied before
-// the nodes changed is, and runs it to its end.
+// run puts a version and a run of it on record without any check, as ones made
+// before the rules changed are, and takes the run to its end: what stops it is
+// the check at run.
 func (r *restricted) run(steps string) (core.Run, []core.StepRun) {
 	r.t.Helper()
 	src := doc(steps)
@@ -214,7 +215,14 @@ func (r *restricted) run(steps string) (core.Run, []core.StepRun) {
 	if _, _, err := r.eng.Services.Flows.PutVersion(bg, core.NewFlowVersion{Tenant: brand, Name: name, Version: "1.0.0", Hash: hash, Source: src.Data}); err != nil {
 		r.t.Fatal(err)
 	}
-	return r.start(hash)
+	run, _, err := r.eng.Services.Runs.CreateRun(bg, core.NewRun{
+		ID: core.NewRunID(core.SystemIDs{}), Tenant: brand, Flow: core.FlowRef{Name: name, Version: "1.0.0", Hash: hash},
+		Trigger: core.TriggerInfo{Kind: "manual", At: time.Now()}, Admitted: true, StartedBy: "flo", RunAs: "flo", At: time.Now(),
+	})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return r.advance(run.ID)
 }
 
 var hashes atomic.Int32
@@ -225,14 +233,19 @@ func (r *restricted) start(hash string) (core.Run, []core.StepRun) {
 	if err != nil {
 		r.t.Fatal(err)
 	}
-	if err := r.eng.Executor.Advance(bg, brand, res.Run.ID); err != nil {
+	return r.advance(res.Run.ID)
+}
+
+func (r *restricted) advance(id core.RunID) (core.Run, []core.StepRun) {
+	r.t.Helper()
+	if err := r.eng.Executor.Advance(bg, brand, id); err != nil {
 		r.t.Fatal(err)
 	}
-	run, err := r.eng.Services.Runs.GetRun(bg, brand, res.Run.ID)
+	run, err := r.eng.Services.Runs.GetRun(bg, brand, id)
 	if err != nil {
 		r.t.Fatal(err)
 	}
-	steps, err := r.eng.Services.Runs.ListSteps(bg, brand, res.Run.ID)
+	steps, err := r.eng.Services.Runs.ListSteps(bg, brand, id)
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -493,4 +506,19 @@ func spew(res flowtest.Result, err error) string {
 		return merr.Error()
 	}
 	return fmt.Sprint(string(b), err)
+}
+
+// A version on record with an expression outside the allow-list is refused
+// when a run of it is asked for, and when one already made is run.
+func TestExpressionFormsAtStartAndRun(t *testing.T) {
+	r := newRestricted(t)
+	steps := "steps:\n" + okStep + "    when: 'trigger.a.matches(\"x\")'\n"
+	run, recs := r.run(steps)
+	if run.Status != core.RunFailed || run.Failure.Code != core.CodeExpressionForm || len(recs) != 0 {
+		t.Errorf("run = %s %+v, %d steps", run.Status, run.Failure, len(recs))
+	}
+	_, err := r.eng.Services.Starter.Start(bg, core.StartRequest{Tenant: brand, Flow: "f", Version: run.Flow.Hash, StartedBy: "flo"})
+	if !core.IsCode(err, core.CodeExpressionForm) {
+		t.Errorf("start: %v", err)
+	}
 }

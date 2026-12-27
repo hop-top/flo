@@ -26,8 +26,8 @@ func TestGatedJobIsNotCompletedDuringPurge(t *testing.T) {
 		t.Error("ran during a purge")
 		return nil
 	})
-	done := e.gates.close("acme")
-	defer done()
+	done, _ := e.gates.close("acme", 0)
+	defer done(false)
 	if err := c.h(context.Background(), core.Job{Tenant: "acme"}); err == nil {
 		t.Error("the job was completed")
 	}
@@ -42,9 +42,9 @@ func TestGateCloseWaitsForWork(t *testing.T) {
 	}
 	closed := make(chan struct{})
 	go func() {
-		done := g.close("acme")
+		done, _ := g.close("acme", 0)
 		close(closed)
-		done()
+		done(true)
 	}()
 	<-ctx.Done() // the work is told to stop
 	select {

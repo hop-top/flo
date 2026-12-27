@@ -232,6 +232,9 @@ type NewRun struct {
 	// MaxAttempts bounds run.advance job pickups; 0 takes the store default.
 	MaxAttempts int
 	At          time.Time // creation time
+	// PinnedVersion refuses the run (flow_version_conflict) when the version
+	// is no longer stored: it was removed since it was read.
+	PinnedVersion bool
 }
 
 // RunPatch changes the non-terminal fields of a run. A nil field is left
@@ -259,6 +262,11 @@ type RunFinish struct {
 	Result  any
 	Usage   Usage
 	At      time.Time
+	// MaxStateKeys and MaxStateBytes bound the flow's state once the staged
+	// writes are in it; over either, nothing is finished (state_too_large).
+	// Zero sets no bound.
+	MaxStateKeys  int
+	MaxStateBytes int
 }
 
 // RunFilter selects runs for listing. Zero fields do not filter.
@@ -322,6 +330,8 @@ type Attempt struct {
 	Effect     Effect    `json:"effect,omitempty"`
 	Failure    *Failure  `json:"failure,omitempty"`
 	Cost       Cost      `json:"cost,omitempty"`
+	// Calls is what the attempt counted against a budget; 0 reads as 1.
+	Calls int `json:"calls,omitempty"`
 }
 
 // Plan is what a node would do, returned instead of doing it (dry run, test

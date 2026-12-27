@@ -7,6 +7,7 @@
 package restrict
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -34,6 +35,8 @@ type Violation struct {
 	Step    string
 	Field   string
 	Message string
+	// Code is the error code, flow_restricted when empty.
+	Code core.Code
 	// Invalid marks a part that could not be read: the flow is invalid
 	// rather than refused.
 	Invalid bool
@@ -61,8 +64,19 @@ const (
 	MaxExprCost = 1_000_000
 	// MaxValueBytes is the largest value an expression builds or returns.
 	MaxValueBytes = 4 << 20
-	// MaxRunBytes is what the step inputs and outputs of one run may hold.
+	// MaxRunBytes is what one run may hold: step inputs, outputs, raw
+	// responses, element items, returns, state writes and the state snapshot.
 	MaxRunBytes = 32 << 20
+	// MaxReturns and MaxStateKeys are how many returns and state keys one
+	// version declares.
+	MaxReturns   = 50
+	MaxStateKeys = 50
+	// MaxFlowStateKeys and MaxFlowStateBytes bound what is stored as the
+	// state of one flow, over all its runs and versions.
+	MaxFlowStateKeys  = 100
+	MaxFlowStateBytes = 4 << 20
+	// MaxDocumentBytes is the largest flow document.
+	MaxDocumentBytes = 256 << 10
 	// MaxParallel is how many attempts of one run are in flight.
 	MaxParallel = 4
 	// MaxFlows is how many flows a tenant holds, MaxVersions how many
@@ -78,16 +92,18 @@ const (
 // Limits are the run limits of a service tenant.
 func (p Policy) Limits() core.RunLimits {
 	return core.RunLimits{
-		Expr:        cel.Limits{Cost: MaxExprCost, ValueBytes: MaxValueBytes},
+		Expr:        cel.Limits{Cost: MaxExprCost, ValueBytes: MaxValueBytes, AllowList: true},
 		MaxAttempts: MaxAttempts, MaxBackoff: MaxBackoff, MaxStepTimeout: MaxStepTimeout,
 		MaxItems: MaxItems, MaxRecords: MaxSteps, MaxRunBytes: MaxRunBytes,
+		MaxStateKeys: MaxFlowStateKeys, MaxStateBytes: MaxFlowStateBytes,
 		MaxParallel: MaxParallel, YieldRetries: true,
 	}
 }
 
-// Document lists what must be refused before a flow is expanded or validated,
-// because doing either would already act on it: an include, which reads a
-// file of the server, and repeats that unroll without bound.
+// Document lists what must be refused before a flow is expanded, validated or
+// any of its expressions type-checked, because doing so would already act on
+// it: an include, which reads a file of the server, repeats that unroll
+// without bound, and expressions outside the allow-list.
 func (p Policy) Document(f *spec.Flow) []Violation {
 	var out []Violation
 	var count func([]spec.Step) int
@@ -113,6 +129,63 @@ func (p Policy) Document(f *spec.Flow) []Violation {
 	}
 	if count(f.Steps) > MaxSteps {
 		out = append(out, Violation{Field: "repeat", Message: fmt.Sprintf("the flow unrolls to more than %d steps", MaxSteps)})
+	}
+	if len(out) > 0 {
+		return out
+	}
+	if out = p.counts(f, f.Steps); len(out) > 0 {
+		return out
+	}
+	return p.forms(f, f.Steps)
+}
+
+// forms are the expressions the allow-list refuses.
+func (p Policy) forms(f *spec.Flow, steps []spec.Step) []Violation {
+	err := cel.CheckForms(f, steps, p.Limits().Expr)
+	if err == nil {
+		return nil
+	}
+	var found cel.Errors
+	if !errors.As(err, &found) {
+		return []Violation{{Message: err.Error(), Invalid: true}}
+	}
+	out := make([]Violation, 0, len(found))
+	for _, e := range found {
+		v := Violation{Step: e.Step, Field: e.Field, Message: e.Msg}
+		if e.Code == cel.CodeForm {
+			v.Code = core.CodeExpressionForm
+		} else {
+			v.Invalid = true
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+// counts bounds the returns and state keys of a flow.
+func (p Policy) counts(f *spec.Flow, steps []spec.Step) []Violation {
+	var out []Violation
+	if len(f.Returns) > MaxReturns {
+		out = append(out, Violation{Field: "returns", Message: fmt.Sprintf("at most %d returns", MaxReturns)})
+	}
+	keys := map[string]bool{}
+	for k := range f.State {
+		keys[k] = true
+	}
+	var walk func([]spec.Step)
+	walk = func(ss []spec.Step) {
+		for i := range ss {
+			if m, ok := ss[i].Outputs["state"].(map[string]any); ok {
+				for k := range m {
+					keys[k] = true
+				}
+			}
+			walk(ss[i].Steps)
+		}
+	}
+	walk(steps)
+	if len(keys) > MaxStateKeys {
+		out = append(out, Violation{Field: "state", Message: fmt.Sprintf("at most %d state keys", MaxStateKeys)})
 	}
 	return out
 }
@@ -204,7 +277,11 @@ func (p Policy) Flow(f *spec.Flow, steps []spec.Step, resolve Resolve) []Violati
 		}
 	}
 	walk(steps)
-	return out
+	// The expanded steps: what unrolling wrote is held to the same rules.
+	expanded := *f
+	expanded.Steps = steps
+	out = append(out, p.counts(&expanded, steps)...)
+	return append(out, p.forms(&expanded, steps)...)
 }
 
 func message(err error) string {

@@ -27,6 +27,9 @@ type StarterDeps struct {
 	RunLog RunLog
 	// Limits, when set, bounds the expressions a start evaluates.
 	Limits func(tenant TenantID) (RunLimits, error)
+	// Admit, when set, is asked about the flow as written before any of its
+	// expressions is compiled.
+	Admit func(tenant TenantID, f *spec.Flow) error
 }
 
 type starter struct {
@@ -96,8 +99,16 @@ func (s *starter) Start(ctx context.Context, req StartRequest) (StartResult, err
 		return StartResult{}, Errorf(CodeFlowVersionConflict, "flow %s: another version became active, try again", req.Flow).
 			WithTransience(TransienceTransient)
 	}
-	f, err := cel.ParseFlow(bytes.NewReader(fv.Source), fv.Name+".yaml")
+	f, err := spec.ParseFlow(bytes.NewReader(fv.Source), fv.Name+".yaml")
 	if err != nil {
+		return StartResult{}, Wrap(CodeInvalidFlow, err)
+	}
+	if s.Admit != nil {
+		if err := s.Admit(req.Tenant, f); err != nil {
+			return StartResult{}, err
+		}
+	}
+	if err := cel.Validate(f); err != nil {
 		return StartResult{}, Wrap(CodeInvalidFlow, err)
 	}
 	set, err := specrun.Decode(f)
@@ -108,7 +119,13 @@ func (s *starter) Start(ctx context.Context, req StartRequest) (StartResult, err
 	if req.Trigger.At.IsZero() {
 		req.Trigger.At = now
 	}
-	group, err := s.group(ctx, f, set, req)
+	var limits RunLimits
+	if s.Limits != nil {
+		if limits, err = s.Limits(req.Tenant); err != nil {
+			return StartResult{}, err
+		}
+	}
+	group, err := s.group(ctx, f, set, req, limits)
 	if err != nil {
 		return StartResult{}, err
 	}
@@ -131,6 +148,8 @@ func (s *starter) Start(ctx context.Context, req StartRequest) (StartResult, err
 		ID: id, Tenant: req.Tenant, Flow: fv.Ref(), Vars: req.Vars, Trigger: req.Trigger,
 		IdemKey: req.IdemKey, Group: group, GroupMax: set.Concurrency.Max, Admitted: dec.Action == GroupRun,
 		StartedBy: req.StartedBy, RunAs: runAs, Record: req.Record, At: now,
+		// A restricted tenant's old versions make room for new ones.
+		PinnedVersion: limits.Expr.AllowList,
 	})
 	if err != nil {
 		_ = s.Groups.Abandon(ctx, req.Tenant, group, id)
@@ -202,16 +221,9 @@ const MaxGroupName = 1024
 
 // group renders the concurrency group: the flow name by default, else the
 // template over the trigger and vars.
-func (s *starter) group(ctx context.Context, f *spec.Flow, set *specrun.Settings, req StartRequest) (string, error) {
+func (s *starter) group(ctx context.Context, f *spec.Flow, set *specrun.Settings, req StartRequest, limits RunLimits) (string, error) {
 	if set.Concurrency.Group == "" {
 		return req.Flow, nil
-	}
-	var limits RunLimits
-	if s.Limits != nil {
-		var err error
-		if limits, err = s.Limits(req.Tenant); err != nil {
-			return "", err
-		}
 	}
 	env, err := cel.EnvForFlow(f, cel.WithLimits(limits.Expr))
 	if err != nil {

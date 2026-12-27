@@ -42,6 +42,15 @@ func (u *unit) runForEach(ctx context.Context) stepResult {
 		return u.fail(err)
 	}
 
+	// The items of new elements are kept with their records.
+	for i, item := range list {
+		if _, ok := t.elems[sp.step.ID][i]; !ok {
+			if err := t.hold(item); err != nil {
+				return u.fail(err)
+			}
+		}
+	}
+
 	first := u.rec.StartedAt == nil
 	if first {
 		now := t.e.d.Clock.Now()
@@ -147,6 +156,10 @@ func (u *unit) aggregate(ctx context.Context, units []*unit, results []stepResul
 		if err := u.t.stage(ctx, u.sp, units[i].act, r.output); err != nil {
 			return u.fail(err)
 		}
+	}
+	// Held again as the step's own output.
+	if err := u.t.hold(outs); err != nil {
+		return u.fail(err)
 	}
 	return u.end(core.StepSucceeded, "", outs, nil)
 }

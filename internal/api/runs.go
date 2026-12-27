@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"hop.top/flo/internal/core"
-	"hop.top/flo/spec/cel"
+	"hop.top/flo/spec"
 	specrun "hop.top/flo/spec/run"
 )
 
@@ -190,10 +190,15 @@ func (s *Server) bindVars(ctx context.Context, t core.TenantID, name string, in 
 	} else {
 		v, err = s.eng.Services.Flows.Active(ctx, t, name)
 	}
+	// The flow of a run on record may have been deleted since: the key alone
+	// still finds its run.
+	if ok && len(in.Vars) == 0 && core.IsCode(err, core.CodeFlowNotFound) {
+		return nil, "", nil
+	}
 	if err != nil {
 		return nil, "", err //nolint:wrapcheck // *core.Error
 	}
-	f, err := cel.ParseFlow(bytes.NewReader(v.Source), v.Name+".yaml")
+	f, err := spec.ParseFlow(bytes.NewReader(v.Source), v.Name+".yaml")
 	if err != nil {
 		return nil, "", core.Wrap(core.CodeInvalidFlow, err)
 	}

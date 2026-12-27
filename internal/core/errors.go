@@ -59,6 +59,7 @@ const (
 	CodeUnresolvedRef        Code = "unresolved_ref" // a reference found no value at run time
 	CodeEvalError            Code = "eval_error"
 	CodeExpressionLimit      Code = "expression_limit" // an expression, or its values, passed a limit
+	CodeExpressionForm       Code = "expression_form"  // a form a service tenant's expression may not use
 	CodeRunLimit             Code = "run_limit"        // a run passed its step, element or data limit
 	CodeRunCancelled         Code = "run_cancelled"
 	CodeInternal             Code = "internal"
@@ -136,6 +137,8 @@ const (
 	CodeKeyReused             Code = "idempotency_key_reused"
 	CodeTenantUnmanaged       Code = "tenant_unmanaged"    // a tenant the service did not create
 	CodeTooMany               Code = "too_many"            // a tenant holds as many flows or versions as it may
+	CodeFlowActive            Code = "flow_active"         // an active flow is not deleted
+	CodeFlowInUse             Code = "flow_in_use"         // a flow with a run still open is not deleted
 	CodeEpochStale            Code = "epoch_stale"         // an access set older than the one held (bos.access/v1)
 	CodeBaseEpochMismatch     Code = "base_epoch_mismatch" // a delta that does not apply to the one held
 )
@@ -170,7 +173,7 @@ func buildCodeTable() map[Code]codeInfo {
 	set(ExitGeneral, TransiencePermanent,
 		CodeRunFailed, CodeCheckFailed, CodeBudgetExceeded, CodeOutputInvalid, CodeInputInvalid,
 		CodeNodeReportedFailure, CodeUpstreamFailed, CodeStateTooLarge, CodeDecisionNotRecorded,
-		CodeUncertain, CodeTrustCapped, CodeUnresolvedRef, CodeEvalError, CodeExpressionLimit, CodeRunLimit, CodeRunCancelled,
+		CodeUncertain, CodeTrustCapped, CodeUnresolvedRef, CodeEvalError, CodeExpressionLimit, CodeExpressionForm, CodeRunLimit, CodeRunCancelled,
 		CodeInternal, CodePlacementRefused, CodeIrreversibleUnsafe, CodeApprovalTimedOut)
 	set(ExitGeneral, TransienceTransient, CodeTimeout, CodeAdmissionUnavailable)
 	set(ExitUsage, TransiencePermanent,
@@ -185,7 +188,7 @@ func buildCodeTable() map[Code]codeInfo {
 		CodeSecretNotFound, CodeScopeUnknown)
 	set(ExitConflict, TransiencePermanent,
 		CodeFlowVersionConflict, CodeDraftStale, CodeDraftDryRunFailed, CodeGrantProvisioned, CodeFlowNotActive, CodeDuplicate,
-		CodeNodeConflict, CodeApprovalAlreadyClosed, CodeKeyReused, CodeTenantUnmanaged, CodeTooMany, CodeEpochStale, CodeBaseEpochMismatch)
+		CodeNodeConflict, CodeApprovalAlreadyClosed, CodeKeyReused, CodeTenantUnmanaged, CodeTooMany, CodeFlowActive, CodeFlowInUse, CodeEpochStale, CodeBaseEpochMismatch)
 	// A lost race is worth one retry against fresh state.
 	set(ExitConflict, TransienceTransient, CodeRunStateConflict, CodeApprovalConflict, CodeTriggerCASLost)
 	set(ExitPermission, TransiencePermanent, CodeGrantDenied, CodeAdmissionDenied, CodeFlowRestricted)

@@ -40,6 +40,12 @@ type platform struct {
 	// of and held are status and block for one tenant's key alone.
 	of   map[string]int
 	held map[string]chan struct{}
+	// reply is the body answered; bodies answers requests holding a text.
+	reply  string
+	bodies map[string]struct {
+		status int
+		after  time.Duration
+	}
 }
 
 func newPlatform(t *testing.T) *platform {
@@ -56,7 +62,15 @@ func newPlatform(t *testing.T) *platform {
 		if b, ok := p.held[auth]; ok {
 			block = b
 		}
+		reply := p.reply
+		var after time.Duration
+		for text, a := range p.bodies {
+			if strings.Contains(string(body), text) {
+				status, after = a.status, a.after
+			}
+		}
 		p.mu.Unlock()
+		time.Sleep(after)
 		if block != nil {
 			select {
 			case <-block:
@@ -66,7 +80,10 @@ func newPlatform(t *testing.T) *platform {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
-		_, _ = io.WriteString(w, `{"ok":true}`)
+		if reply == "" {
+			reply = `{"ok":true}`
+		}
+		_, _ = io.WriteString(w, reply)
 	}))
 	t.Cleanup(p.Close)
 	return p
@@ -76,6 +93,36 @@ func (p *platform) got() []call {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return append([]call(nil), p.calls...)
+}
+
+// answer sets the body of every answer.
+func (p *platform) answer(body string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.reply = body
+}
+
+// body sets how a request holding text is answered, and after how long.
+func (p *platform) body(text string, status int, after time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.bodies == nil {
+		p.bodies = map[string]struct {
+			status int
+			after  time.Duration
+		}{}
+	}
+	p.bodies[text] = struct {
+		status int
+		after  time.Duration
+	}{status, after}
+}
+
+// timeout is a context that ends after d.
+func timeout(t *testing.T, d time.Duration) context.Context {
+	ctx, cancel := context.WithTimeout(t.Context(), d)
+	t.Cleanup(cancel)
+	return ctx
 }
 
 // tenant sets how the platform answers one tenant's key.

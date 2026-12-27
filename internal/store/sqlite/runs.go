@@ -83,6 +83,17 @@ func (s *RunStore) CreateRun(ctx context.Context, in core.NewRun) (core.Run, boo
 				return err
 			}
 		}
+		if in.PinnedVersion {
+			var held int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_versions WHERE flow = ? AND hash = ?`,
+				in.Flow.Name, in.Flow.Hash).Scan(&held); err != nil {
+				return internal(err)
+			}
+			if held == 0 {
+				return core.Errorf(core.CodeFlowVersionConflict, "flow %s: the version was removed, try again", in.Flow.Name).
+					WithTransience(core.TransienceTransient)
+			}
+		}
 		var n int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE id = ?`, string(in.ID)).Scan(&n); err != nil {
 			return internal(err)
@@ -466,6 +477,33 @@ func (s *StateStore) Staged(ctx context.Context, tenant core.TenantID, run core.
 	return kv(ctx, q, `SELECT key, value FROM staged WHERE run_id = ?`, string(run))
 }
 
+// stateWithin refuses (state_too_large) the writes of a run that take the
+// state of its flow over the bounds; the caller's transaction is dropped.
+func stateWithin(ctx context.Context, tx *sql.Tx, flow string, run core.RunID, fin core.RunFinish) error {
+	if fin.MaxStateKeys <= 0 && fin.MaxStateBytes <= 0 {
+		return nil
+	}
+	var written, keys, size int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM staged WHERE run_id = ?`, string(run)).Scan(&written); err != nil {
+		return internal(err)
+	}
+	if written == 0 {
+		return nil
+	}
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(key AS BLOB)) + LENGTH(CAST(value AS BLOB))), 0) FROM state_kv WHERE flow = ?`,
+		flow).Scan(&keys, &size); err != nil {
+		return internal(err)
+	}
+	switch {
+	case fin.MaxStateKeys > 0 && keys > fin.MaxStateKeys:
+		return core.Errorf(core.CodeStateTooLarge, "flow %s would hold %d state keys, at most %d", flow, keys, fin.MaxStateKeys)
+	case fin.MaxStateBytes > 0 && size > fin.MaxStateBytes:
+		return core.Errorf(core.CodeStateTooLarge, "the state of flow %s would be larger than %d bytes", flow, fin.MaxStateBytes)
+	}
+	return nil
+}
+
 // FinishRun implements core.StateStore.
 func (s *StateStore) FinishRun(ctx context.Context, tenant core.TenantID, id core.RunID, fin core.RunFinish) (core.Run, error) {
 	if err := core.RequireTenant(tenant); err != nil {
@@ -492,6 +530,9 @@ func (s *StateStore) FinishRun(ctx context.Context, tenant core.TenantID, id cor
 				`INSERT INTO state_kv (flow, key, value) SELECT ?, key, value FROM staged WHERE run_id = ? ON CONFLICT (flow, key) DO UPDATE SET value = excluded.value`,
 				r.Flow.Name, string(id)); err != nil {
 				return internal(err)
+			}
+			if err := stateWithin(ctx, tx, r.Flow.Name, id, fin); err != nil {
+				return err
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM staged WHERE run_id = ?`, string(id)); err != nil {

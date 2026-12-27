@@ -1,0 +1,39 @@
+# Sends the brand's welcome to one person, or says why not.
+#
+# Declared repeatable (write-shared, a capability that does not end in .send,
+# more than one attempt) so that the engine sends an interrupted step again
+# after a crash. That is safe for a message because the platform, not the
+# engine, decides: it claims the person before it sends, answers a repeat of
+# the same Idempotency-Key with the first outcome, never sends a second
+# welcome to a person whatever the key, and never sends again what may have
+# left. Raising the class to irreversible, or a capability ending in .send,
+# would leave a crashed run waiting for a person.
+node: host/welcome.send@1
+kind: http
+description: Ask the platform to welcome a confirmed person.
+request:
+  method: POST
+  url: "{{ config.host.url }}/api/v1/flow-actions/welcome"
+  json: { leadId: "{{ in.lead }}", subjectId: "{{ in.subject }}" }
+  auth: { secret: brand_key, scheme: bearer }
+inputs:
+  lead: { type: string, default: "", description: "The lead's id. Give this or subject." }
+  subject: { type: string, default: "", description: "The subject id events carry." }
+outputs:
+  from: body
+  schema:
+    type: object
+    required: [outcome]
+    properties:
+      outcome: { type: string, enum: [held, sent, skipped, unknown] }
+      reason: { type: string }
+side_effect: write-shared
+privacy: local
+# No idempotency_key: the engine's own, one per run and step, is then sent as
+# Idempotency-Key, the same on every retry and restart.
+idempotent: true
+capabilities: [welcome.write]
+timeout: 30s
+# 503 means nothing was sent and is worth asking again: the lead or its
+# confirmation is not written yet, or the message did not leave.
+retry: { max_attempts: 8, backoff: 5s }

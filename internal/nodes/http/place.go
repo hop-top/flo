@@ -49,6 +49,14 @@ func place(before string, refs cel.Refs, v any) (string, error) {
 			return "", core.New(core.CodeInputInvalid, `request.url: a value may not hold a "." or ".." segment`)
 		}
 	}
+	// Decoding it once gives the value back: what it still encodes, a second
+	// decoding would turn into another path.
+	lower := strings.ToLower(text)
+	for _, enc := range []string{"%2e", "%2f", "%5c"} {
+		if strings.Contains(lower, enc) {
+			return "", core.New(core.CodeInputInvalid, "request.url: a value may not hold an encoded dot or slash")
+		}
+	}
 	return escapeSegment(text), nil
 }
 
