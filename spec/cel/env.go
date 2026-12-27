@@ -55,7 +55,10 @@ func EnvForFlow(f *spec.Flow, opts ...Option) (*Env, error) {
 }
 
 // library are the options every environment starts from.
-func library() []celgo.EnvOption {
+func library(l Limits) []celgo.EnvOption {
+	if l.AllowList {
+		return restrictedEnv()
+	}
 	return []celgo.EnvOption{ext.Lists(), ext.Strings(ext.StringsMaxPrecision(maxPrecision)),
 		celgo.RegexProgramSizeLimit(maxRegexProgram)}
 }
@@ -63,7 +66,7 @@ func library() []celgo.EnvOption {
 func newEnv(vars map[string]spec.VarDef, ids []string, o []Option) (*Env, error) {
 	limits := optionsOf(o).limits
 	dyn := celgo.MapType(celgo.StringType, celgo.DynType)
-	opts := append(library(),
+	opts := append(library(limits),
 		celgo.Variable("item", celgo.DynType), celgo.Variable("index", celgo.IntType),
 		celgo.Variable("out", celgo.DynType))
 	for _, ns := range mapNamespaces {
@@ -99,16 +102,18 @@ func newEnv(vars map[string]spec.VarDef, ids []string, o []Option) (*Env, error)
 	return &Env{env: env, known: known, limits: limits, vars: declared}, nil
 }
 
-func newTriggerEnv() (*Env, error) {
-	env, err := celgo.NewEnv(append(library(),
+func newTriggerEnv() (*Env, error) { return newTriggerEnvOf(DefaultLimits) }
+
+func newTriggerEnvOf(l Limits) (*Env, error) {
+	env, err := celgo.NewEnv(append(library(l),
 		celgo.Variable("trigger", celgo.MapType(celgo.StringType, celgo.DynType)))...)
 	if err == nil {
-		env, err = guarded(env, DefaultLimits)
+		env, err = guarded(env, l)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("cel env: %w", err)
 	}
-	return &Env{env: env, known: map[string]bool{}, limits: DefaultLimits}, nil
+	return &Env{env: env, known: map[string]bool{}, limits: l}, nil
 }
 
 func isNamespace(n string) bool {

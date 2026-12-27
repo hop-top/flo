@@ -23,6 +23,9 @@ type Limits struct {
 	// ValueBytes is the largest value built or returned, by the size of
 	// ValueSize.
 	ValueBytes int
+	// AllowList takes the listed forms only (CodeForm, forms.go): what a
+	// restricted flow is compiled with.
+	AllowList bool
 }
 
 // DefaultLimits are the limits of an environment that names none.
@@ -55,6 +58,7 @@ func WithLimits(l Limits) Option {
 		if l.ValueBytes > 0 {
 			o.limits.ValueBytes = l.ValueBytes
 		}
+		o.limits.AllowList = o.limits.AllowList || l.AllowList
 	}
 }
 
@@ -70,11 +74,17 @@ func optionsOf(opts []Option) options {
 // run time (its arguments are dyn, as every namespace of a flow is) costs one
 // unit however long they are, so a concatenation of megabytes is nearly free.
 // Those calls are charged for the bytes they read and build.
-type charger struct{}
+//
+// In an allow-list environment a conversion of a text is charged for its
+// length too: CEL prices one of a known type as one unit, and parsing reads it
+// all.
+type charger struct{ conversions bool }
 
 // CallCost implements the cost tracker's estimator; nil keeps CEL's price.
-func (charger) CallCost(_, overload string, args []ref.Val, result ref.Val) *uint64 {
-	if overload != "" {
+func (c charger) CallCost(function, overload string, args []ref.Val, result ref.Val) *uint64 {
+	_, converts := conversions[function]
+	charged := c.conversions && converts && len(args) == 1 && byteLen(args[0]) > 0
+	if overload != "" && !charged {
 		return nil
 	}
 	n := byteLen(result)
@@ -381,5 +391,16 @@ func evalError(ctx context.Context, err error) error {
 	if strings.Contains(err.Error(), "no such key") || strings.Contains(err.Error(), "no such attribute") {
 		code = CodeUnresolved
 	}
-	return &Error{Code: code, Msg: strings.ReplaceAll(err.Error(), inAlias, "in")}
+	return &Error{Code: code, Msg: cut(strings.ReplaceAll(err.Error(), inAlias, "in"))}
+}
+
+// maxMessage is the longest message of a failed evaluation: one may quote a
+// value of the run, and is stored with it.
+const maxMessage = 512
+
+func cut(s string) string {
+	if len(s) <= maxMessage {
+		return s
+	}
+	return strings.ToValidUTF8(s[:maxMessage], "") + "..."
 }
