@@ -194,7 +194,12 @@ func TestEnqueueDoesNotBlockClaims(t *testing.T) {
 	ctx, cancel := context.WithCancel(bg)
 	done := make(chan error, 1)
 	go func() { done <- w.Serve(ctx) }()
-	defer func() { cancel(); <-done }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
 	began := time.Now()
 	var wg sync.WaitGroup
 	for n := range 8 {
