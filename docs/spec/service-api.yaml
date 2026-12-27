@@ -25,7 +25,8 @@ info:
     version's `hash`. A stored flow whose bytes are no installed template (an
     older document, a changed row, a template taken off the disk) does not
     run: start and activate answer `flow_restricted`, `GET .../flows` says
-    `installed: false`, and it can still be paused and deleted.
+    `installed: false`, and it can still be paused and deleted. It is the
+    flow's trouble only: the tenant is not reported as failed.
 
     **Upgrading** a template: install the new version beside the old one (a
     file of its own, its `version` raised) and restart. Then, per tenant,
@@ -50,12 +51,38 @@ info:
     read by expressions and never becomes part of one, and in an action's
     address it takes one escaped place.
 
-    A template may use the whole expression language and schedules. It may
-    use actions of the platform pack only, and no `include`, `exec`, `agent`,
-    `human`, sub-flow, `check`, calendar trigger or other `run_as`. Its
-    `config` namespace holds the platform pack's settings only. A template is
-    unreasonable, and the service then does not start, naming its file, when
-    it has YAML anchors or aliases; breaks a limit below; holds a schedule
+    A template may use schedules, and actions of the platform pack only: no
+    `include`, `exec`, `agent`, `human`, sub-flow, `check`, calendar trigger
+    or other `run_as`. Its `config` namespace holds the platform pack's
+    settings only.
+
+    **Expressions** of a template use the forms below and no other, checked on
+    the parsed text when the template is read:
+
+    - literals of scalars;
+    - reading a variable, a field, or an index by a constant;
+    - `has()`;
+    - `==`, `!=`, `<`, `<=`, `>`, `>=`, `!`, `&&`, `||`, the conditional;
+    - `-`, `*`, `/`, `%` on numbers, and `+` where one side is a number or a
+      text by its expression (a literal, a conversion, `size`, arithmetic); it
+      joins texts, and `trigger.a + trigger.b` is refused;
+    - `size()`;
+    - `startsWith`, `endsWith`, `contains`, with a literal argument;
+    - `in`, with a list of literals on the right;
+    - `int()`, `uint()`, `double()`, `string()`, `bool()`.
+
+    So there is no `map`, `filter`, `all`, `exists` or other macro but
+    `has()`, no function of lists, no `matches`, `indexOf`, `replace`, `split`
+    or `join`, no `in` over data, and no list or map literal but the one
+    beside `in`. Nothing loops over data, so the work of an expression is
+    bounded by its own length and the sizes of what it reads. This guards against an author's mistakes, not
+    against one who works around it. The platform pack's node specs are the
+    operator's too and are not held to these forms. The operator's own flows,
+    of tenants the API did not make, use the whole language.
+
+    A template is unreasonable, and the service then does not start, naming
+    its file (and the expression, for a form), when it has YAML anchors or
+    aliases; uses a form not listed; breaks a limit below; holds a schedule
     that fires more often than the stated minimum, lists a BY value twice,
     never occurs, has a sub-daily INTERVAL that does not divide the day, or a
     jitter of the minimum or more (or negative); or has an expression that,
@@ -68,6 +95,8 @@ info:
     | Limit | Value | Over it |
     |---|---|---|
     | Template file | 256 KiB | start refused |
+    | Trigger payload, as compact JSON | 64 KiB | `413 payload_too_large`, nothing stored |
+    | Stops of the process while one run is at work | 3 | `run_abandoned` |
     | Vars of one template | 20 | start refused |
     | Widest `max_length` of a value | 4096 | start refused |
     | Widest `max_items` of a list value | 50 | start refused |
@@ -99,8 +128,15 @@ info:
     | Trigger event log | 4 MiB | oldest dropped |
 
     A step's own `budget` counts over all its attempts. The cost and size
-    limits guard against a template's mistakes on large input; they are not a
-    wall against whoever writes a template.
+    limits of a rendering are a second net behind the forms; they are counted
+    after a call has run.
+
+    **A run that stops the process** is not run for ever. Each time the claim
+    of a run runs out (the process was killed or ran out of memory while at
+    work on it) is counted; at the third the run is failed
+    (`run_abandoned`) without its flow being read. A run that was only in
+    flight beside it each time is failed too. A stop by signal that drains is
+    not counted.
 
     **Storage** of a tenant is the live pages of its database, its run logs
     and its secrets; its rows in the shared jobs database are not counted. It
@@ -110,8 +146,11 @@ info:
     **Start rate**: a bucket per tenant of the burst, refilled at the hourly
     rate; schedules count. A repeat of an `idempotency_key` does not. It is
     kept in memory and full again after a restart. A scheduled fire refused by
-    either is recorded as skipped. Settings: `api.storage_quota` (bytes),
-    `api.start_rate`, `api.start_burst`; 0 sets no limit.
+    either is not tried again: it is recorded as skipped, with its time and
+    reason, under `GET .../flows/{flow}/fires`. Settings:
+    `api.storage_quota` (bytes), `api.start_rate`, `api.start_burst`,
+    `api.max_payload` (bytes); 0 sets no limit, and 0 for either of rate and
+    burst sets no start limit.
 
     **One tenant's broken data** does not keep the service from starting. A
     tenant whose start-up pass fails is marked, reported by `/readyz` and
@@ -242,7 +281,8 @@ paths:
     post:
       summary: Apply an installed template with values
       description: |
-        The flow is named as the template. Stores the version as `draft` when
+        The version applied last is the flow's `latest`, and what activate
+        takes when told no hash. The flow is named as the template. Stores the version as `draft` when
         the tenant does not hold it; one it holds takes the new values, at
         once for new runs if it is the active one, and keeps its state. Runs
         under way keep theirs. `values` left out, or a var left out, takes the
@@ -295,7 +335,7 @@ paths:
     delete:
       summary: Delete a flow that is not active; a missing one is not an error
       description: |
-        Removes its versions, state and triggers. Its finished runs stay, and
+        Removes its versions, state, triggers and fires. Its finished runs stay, and
         a repeat of a key still answers with its run. Pause an
         active flow first (`flow_active`); a flow with a run not yet finished
         is kept (`flow_in_use`).
@@ -312,6 +352,11 @@ paths:
     post:
       summary: Make a version the one new runs start on; idempotent
       description: |
+        `version` as a hash names those bytes. As a template's `version`, it
+        takes the one of that version applied last; left out, the version
+        applied last. So what apply accepted is what this activates, also after
+        a file was edited and put back.
+
         A version is stored as active only with its schedules worked out; when
         their fires cannot be queued, the version active before stays so, else
         this one is left paused.
@@ -336,6 +381,32 @@ paths:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/StateChange" } } } }
         "404": { $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
+
+  /v1/tenants/{tenant}/flows/{flow}/fires:
+    parameters:
+      - { $ref: "#/components/parameters/tenant" }
+      - { $ref: "#/components/parameters/flow" }
+    get:
+      summary: What came of the flow's scheduled fires, newest first
+      description: |
+        Those that started nothing too: a fire refused by the start rate or
+        the storage quota is `skipped`, with the code as `reason`. A tenant
+        keeps 1000 fires.
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+      responses:
+        default: { $ref: "#/components/responses/Error" }
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [fires]
+                properties:
+                  fires: { type: array, items: { $ref: "#/components/schemas/Fire" } }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
 
   /v1/tenants/{tenant}/flows/{flow}/runs:
     parameters:
@@ -379,6 +450,9 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Started" } } }
         "400": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        "413":
+          description: "`payload_too_large` (the trigger payload), `body_too_large`"
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "422":
           description: |
             `eval_error`, `unresolved_ref` or `expression_limit` of the
@@ -467,7 +541,7 @@ components:
             type: object
             additionalProperties: false
             properties:
-              version: { type: string, description: "version hash or document version; empty: activate takes the newest, pause the live one" }
+              version: { type: string, description: "version hash or template version; empty: activate takes the one applied last, pause the live one" }
   responses:
     Health:
       description: Probe verdict
@@ -497,7 +571,7 @@ components:
         `template_not_found`; 405 `method_not_allowed`; 409
         `tenant_unmanaged`, `flow_not_active`, `flow_version_conflict`,
         `idempotency_key_reused`, `flow_active`, `flow_in_use`; 413
-        `body_too_large`; 415 `unsupported_media_type`; 422 `invalid_flow`,
+        `body_too_large`, `payload_too_large`; 415 `unsupported_media_type`; 422 `invalid_flow`,
         `flow_restricted`, `node_not_found`, `expression_limit`,
         `eval_error`, `unresolved_ref`, `input_invalid` and other validation
         codes; 429 `start_rate_exceeded`; 503 `unavailable`; 507
@@ -586,6 +660,15 @@ components:
       type: string
       enum: [queued, running, awaiting_approval, succeeded, failed, cancelled]
       description: "awaiting_approval cannot happen to a flow this API accepts"
+    Fire:
+      type: object
+      required: [at, recorded_at, outcome]
+      properties:
+        at: { type: string, format: date-time, description: "the occurrence" }
+        recorded_at: { type: string, format: date-time }
+        outcome: { type: string, enum: [started, skipped, missed, duplicate] }
+        reason: { type: string, description: "why nothing started: an error code, `overlap`, or how many were missed" }
+        run: { type: string }
     Failure:
       type: object
       required: [code, class, message]
@@ -600,7 +683,7 @@ components:
             `admission_denied`, `flow_restricted`, `eval_error`,
             `unresolved_ref`, `budget_exceeded`, `state_too_large`,
             `node_not_found`, `invalid_flow`, `run_cancelled`, `internal`,
-            `expression_limit`, `run_limit`.
+            `expression_limit`, `run_limit`, `run_abandoned`.
             Treat an unknown code as a general failure.
         class: { type: string, enum: [transient, permanent, unknown] }
         message: { type: string }

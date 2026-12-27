@@ -49,6 +49,13 @@ curl -H "$H" -H 'Content-Type: application/json' $B/flows \
 curl -H "$H" -X POST $B/flows/welcome/activate
 ```
 
+A template's expressions use a short list of forms: reading values, comparing
+them, boolean logic, arithmetic, joining texts, `size`, a few string tests and
+conversions. No `map`, `filter`, `all` or other macro, no list functions, no
+`matches`, `indexOf`, `replace`, `split` or `join`. The contract has the list;
+a template using anything else stops the service, with its file and the
+expression named.
+
 **Upgrade.** Add the new version as a second file with a higher `version`,
 restart, then apply and activate it per tenant. Runs under way finish on
 theirs: keep the old file until none is left. A file edited in place is another
@@ -68,7 +75,8 @@ service from starting, with its file named; the contract lists the rules.
 | `engine.tenant_share` (`FLO_ENGINE_TENANT_SHARE`) | a quarter of the workers with a platform pack | most jobs of one tenant at once |
 | `api.storage_quota` (`FLO_API_STORAGE_QUOTA`) | `2147483648` (2 GiB) | bytes one service tenant keeps on disk; `0` no limit |
 | `api.start_rate` (`FLO_API_START_RATE`) | `600` | runs one service tenant starts in an hour; `0` no limit |
-| `api.start_burst` (`FLO_API_START_BURST`) | `100` | of those, how many at once |
+| `api.start_burst` (`FLO_API_START_BURST`) | `100` | of those, how many at once; `0` no start limit |
+| `api.max_payload` (`FLO_API_MAX_PAYLOAD`) | `65536` | bytes of a trigger payload of a service tenant; `0` no bound of its own |
 | `api.share_data_root` (`FLO_API_SHARE_DATA_ROOT`) | `false` | serve a data root holding tenants the API did not make |
 | `FLO_SECRETS_KEY` | none | PEM Ed25519 private key: encrypts service tenants' secrets at rest; environment only |
 
@@ -112,6 +120,12 @@ process dies counts as an attempt.
 **Restart.** A killed process's runs are picked up once their claim expires
 (`engine.claim_ttl`, default 5m). Finished steps are not repeated; the
 interrupted one is sent again with the same `Idempotency-Key`.
+
+**A run that stops the process** is failed (`run_abandoned`) the third time,
+so it cannot take the service down again and again.
+
+**Scheduled runs that did not start** (rate, quota and the like) are listed by
+`GET .../flows/{flow}/fires`, with time and reason.
 
 **Workers.** A tenant holds at most its share of them and tenants are served
 in turns; a retry's wait holds none.
