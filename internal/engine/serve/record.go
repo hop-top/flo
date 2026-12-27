@@ -54,6 +54,9 @@ type recSession struct {
 func (e *Engine) advance(ctx context.Context, j core.Job) error {
 	var p core.RunAdvancePayload
 	if json.Unmarshal(j.Payload, &p) == nil {
+		if given, err := e.giveUp(ctx, j, p); given || err != nil {
+			return err
+		}
 		if run, err := e.Services.Runs.GetRun(ctx, p.Tenant, p.Run); err == nil && run.Record && !run.Status.Terminal() {
 			if s := e.beginRecording(ctx, run); s != nil {
 				err := e.Executor.Handle(context.WithValue(ctx, recKey{}, s), j)
@@ -63,6 +66,26 @@ func (e *Engine) advance(ctx context.Context, j core.Job) error {
 		}
 	}
 	return e.Executor.Handle(ctx, j)
+}
+
+// MaxStops is how many times in its life a run of a service tenant may be at
+// work when the process stops: it is then failed instead.
+const MaxStops = 3
+
+// giveUp fails a service tenant's run that was at work MaxStops times when a
+// claim on it ran out, so that it cannot stop the process again and again. A
+// run that was only in flight beside it each time is failed too: which of them
+// stopped the process is not known.
+func (e *Engine) giveUp(ctx context.Context, j core.Job, p core.RunAdvancePayload) (bool, error) {
+	if j.Expired < MaxStops {
+		return false, nil
+	}
+	if _, service, err := e.Policy(p.Tenant); err != nil || !service {
+		return false, err
+	}
+	e.Config.Logger.Error("run given up", "tenant", p.Tenant, "run", string(p.Run), "stopped", j.Expired)
+	why := core.FailureOf(core.Errorf(core.CodeRunAbandoned, "the process stopped %d times while the run was at work", j.Expired))
+	return true, e.Executor.Abandon(ctx, p.Tenant, p.Run, why)
 }
 
 // beginRecording opens the recording of run, or takes up the one an earlier

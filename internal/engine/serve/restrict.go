@@ -53,7 +53,9 @@ func (e *Engine) Limits(tenant core.TenantID) (core.RunLimits, error) {
 	if err != nil || !ok {
 		return core.RunLimits{}, err
 	}
-	return p.Limits(), nil
+	out := p.Limits()
+	out.MaxPayload = e.Config.MaxPayload
+	return out, nil
 }
 
 // scopeConfig leaves a restricted tenant its platform pack's configuration

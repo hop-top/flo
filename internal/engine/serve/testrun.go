@@ -103,9 +103,18 @@ func (e *Engine) prepareTest(ctx context.Context, tenant core.TenantID, req Test
 	if err != nil {
 		return testPrep{}, core.Wrap(core.CodeInvalidFlow, err)
 	}
-	vars, err := specrun.ResolveVars(f, req.Vars)
+	// A service tenant's version has the values it was applied with.
+	vars, err := e.admit(tenant, v)
 	if err != nil {
-		return testPrep{}, core.Wrap(core.CodeInvalidVar, err).WithSuggestion("--var name=value, typed per the flow's vars")
+		return testPrep{}, err
+	}
+	switch {
+	case vars == nil:
+		if vars, err = specrun.ResolveVars(f, req.Vars); err != nil {
+			return testPrep{}, core.Wrap(core.CodeInvalidVar, err).WithSuggestion("--var name=value, typed per the flow's vars")
+		}
+	case len(req.Vars) > 0:
+		return testPrep{}, core.Errorf(core.CodeInvalidVar, "flow %s: its vars are the values it was applied with", v.Name)
 	}
 	runAs := f.RunAs
 	if runAs == "" {
@@ -221,7 +230,6 @@ func (e *Engine) TestFlow(ctx context.Context, tenant core.TenantID, req TestReq
 	}
 	defer func() { _ = sb.Close(context.WithoutCancel(ctx)) }()
 	scrub.sb, sb.learn = sb, scrub.learn
-	sb.chosenVars = len(req.Vars) > 0
 
 	run, recs, err := sb.runOnce(ctx, tenant, req.Caller, v, vars, trigger, choice.seed)
 	if err != nil {
@@ -294,8 +302,6 @@ type sandbox struct {
 	state core.StateStore
 	// learn, when set, is told the inputs of every node dispatched.
 	learn func(map[string]any)
-	// chosenVars: the test was given vars (core.StartRequest.VarsChosen).
-	chosenVars bool
 }
 
 // openSandbox opens an engine over a new data root that sees what the real
@@ -361,7 +367,7 @@ func (sb *sandbox) runOnce(ctx context.Context, tenant core.TenantID, caller str
 		return core.Run{}, nil, err //nolint:wrapcheck // *core.Error
 	}
 	res, err := svc.Starter.Start(ctx, core.StartRequest{
-		Tenant: tenant, Flow: v.Name, Version: v.Hash, Vars: vars, VarsChosen: sb.chosenVars, StartedBy: caller,
+		Tenant: tenant, Flow: v.Name, Version: v.Hash, Vars: vars, StartedBy: caller,
 		Trigger: core.TriggerInfo{Kind: specrun.TriggerManual, Payload: trigger},
 	})
 	if err != nil {

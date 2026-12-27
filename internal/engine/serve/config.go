@@ -142,6 +142,9 @@ type Config struct {
 	// StartBurst how many at once. Zero takes the defaults, a negative rate
 	// sets no limit.
 	StartRate, StartBurst int
+	// MaxPayload is the most bytes of a trigger payload of a service tenant;
+	// zero is DefaultMaxPayload, a negative value sets no bound of its own.
+	MaxPayload int
 	// TenantRetry is how often a tenant whose start-up pass failed is tried
 	// again; zero is DefaultTenantRetry.
 	TenantRetry time.Duration
@@ -200,7 +203,10 @@ func (c *Config) defaults() error {
 	if c.StartRate == 0 {
 		c.StartRate = DefaultStartRate
 	}
-	if c.StartBurst <= 0 {
+	if c.MaxPayload == 0 {
+		c.MaxPayload = DefaultMaxPayload
+	}
+	if c.StartBurst == 0 {
 		c.StartBurst = DefaultStartBurst
 	}
 	return nil

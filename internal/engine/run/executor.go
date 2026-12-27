@@ -83,6 +83,33 @@ func (e *Executor) Handle(ctx context.Context, j core.Job) error {
 	return e.Advance(ctx, p.Tenant, p.Run)
 }
 
+// Abandon fails a run without reading its flow or evaluating anything: what
+// is open of it is cancelled. A run that has ended is only released.
+func (e *Executor) Abandon(ctx context.Context, tenant core.TenantID, id core.RunID, why *core.Failure) error {
+	run, err := e.d.Runs.GetRun(ctx, tenant, id)
+	if err != nil {
+		return err //nolint:wrapcheck // port error passes through
+	}
+	if run.Status.Terminal() {
+		return e.d.Starter.Release(ctx, run) //nolint:wrapcheck // port error passes through
+	}
+	t := e.newTurn(ctx, run, nil)
+	defer t.close()
+	steps, err := e.d.Runs.ListSteps(ctx, tenant, id)
+	if err != nil {
+		return err //nolint:wrapcheck // port error passes through
+	}
+	for _, rec := range steps {
+		if !rec.Status.Terminal() {
+			rec.Status, rec.Reason = core.StepCancelled, core.ReasonRunCancelled
+			if err := e.d.Runs.PutStep(ctx, tenant, rec); err != nil {
+				return err //nolint:wrapcheck // port error passes through
+			}
+		}
+	}
+	return t.finish(core.RunFailed, why, nil)
+}
+
 // Advance runs one turn of a run: from where it stands to its next park or
 // its terminal status.
 func (e *Executor) Advance(ctx context.Context, tenant core.TenantID, id core.RunID) error {

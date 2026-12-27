@@ -294,9 +294,17 @@ func (s *Scheduler) ReconcileTenant(ctx context.Context, t core.TenantID) error 
 	}
 	var errs []error
 	for _, f := range flows {
-		if f.Active != nil {
-			errs = append(errs, s.Sync(ctx, t, *f.Active))
+		if f.Active == nil {
+			continue
 		}
+		// A version that may not run (its template is gone) is left as it
+		// is: its fires say so, and it is no fault of the tenant's.
+		if s.Admit != nil {
+			if _, err := s.Admit(t, *f.Active); core.IsCode(err, core.CodeFlowRestricted) {
+				continue
+			}
+		}
+		errs = append(errs, s.Sync(ctx, t, *f.Active))
 	}
 	return errors.Join(errs...)
 }

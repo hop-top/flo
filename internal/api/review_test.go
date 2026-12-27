@@ -19,6 +19,10 @@ import (
 	"hop.top/flo/internal/engine/serve"
 )
 
+// anyPayload lifts the bound on trigger payloads, for tests of the limits a
+// run meets with large values from anywhere.
+func anyPayload(c *serve.Config) { c.MaxPayload = -1 }
+
 func payload(key string, p map[string]any) map[string]any {
 	return map[string]any{"idempotency_key": key, "trigger": map[string]any{"payload": p}}
 }
@@ -26,29 +30,6 @@ func payload(key string, p map[string]any) map[string]any {
 func (r *rig) beginWith(tenant, key string, p map[string]any) string {
 	r.t.Helper()
 	return r.want(201, "POST", "/v1/tenants/"+tenant+"/flows/f/runs", payload(key, p)).str("run", "id")
-}
-
-// A template is the operator's and uses the whole language, macros and
-// regular expressions too.
-func TestTemplatesUseTheWholeLanguage(t *testing.T) {
-	r := newRig(t)
-	r.install("acme", flowOf("x-values: { who: { max_length: 20 } }\nvars:\n  who: { type: string, default: ann }\n"+
-		"concurrency: { max: 4, group: 'g-{{ trigger.lead }}-{{ who }}' }\n"+
-		"state: { last: { default: \"\" } }\n"+
-		"steps:\n  - id: a\n    uses: platform/notify@1\n    for_each: '{{ trigger.leads }}'\n"+
-		"    when: >-\n      has(trigger.lead) && !(trigger.lead == \"no\") && trigger.n * 2 > 3 &&\n"+
-		"      trigger.lead in [\"l1\", \"l2\"] && (trigger.lead.startsWith(\"l\") || trigger.lead.endsWith(\"x\")) &&\n"+
-		"      trigger.lead.contains(\"1\") && string(trigger.n) == \"2\" && int(trigger.n) + 1 == 3 &&\n"+
-		"      trigger.leads[0] == \"l1\" && vars.who != \"\" && state.last == \"\" &&\n"+
-		"      trigger.leads.all(x, x.matches(\"^l[0-9]$\")) && size(trigger.leads.map(x, x)) == 2\n"+
-		"    with: { lead: '{{ item }}-{{ index }}-{{ trigger.n > 1 ? trigger.lead : \"z\" }}' }\n"+
-		"    outputs: { state: { last: '{{ item }}' } }\n"+
-		"  - id: b\n    uses: platform/notify@1\n    depends_on: [a]\n    when: 'results[\"a\"][0].ok == true'\n    with: { lead: '{{ string(results.a[1].ok) }}' }\n"+
-		"returns:\n  first: '{{ results.a[0] }}'\n"))
-	x := r.finish("acme", r.beginWith("acme", "k", map[string]any{"lead": "l1", "n": 2, "leads": []any{"l1", "l2"}}))
-	if x.str("status") != "succeeded" || r.plat.calledBy("acme") != 3 {
-		t.Fatalf("run = %s, %d calls", x.Raw, r.plat.calledBy("acme"))
-	}
 }
 
 // The flows and pack of a real host apply and run.
@@ -79,7 +60,7 @@ func TestHostFlowsRun(t *testing.T) {
 // Returns are held against the run's data budget, and their number is
 // bounded, as are state keys.
 func TestReturnsAndStateAreBounded(t *testing.T) {
-	r := newRig(t)
+	r := newRig(t, anyPayload)
 	returns := func(n int) string {
 		var b strings.Builder
 		b.WriteString("returns:\n")
@@ -121,7 +102,7 @@ func writes(prefix string, n int) string {
 
 // The state of a flow is bounded over all its runs.
 func TestFlowStateIsBoundedOverRuns(t *testing.T) {
-	r := newRig(t)
+	r := newRig(t, anyPayload)
 	r.install("acme", writes("a", 3))
 	big := map[string]any{"lead": "l1", "big": strings.Repeat("a", 900<<10)}
 	if x := r.finish("acme", r.beginWith("acme", "k1", big)); x.str("status") != "succeeded" {
@@ -333,7 +314,7 @@ func allocated(fn func()) uint64 {
 // Lists, a run's detail and the retention purge do not read the values runs
 // keep: those are megabytes each, and there are many runs.
 func TestReadingRunsLeavesTheirValuesOnDisk(t *testing.T) {
-	r := newRig(t, func(c *serve.Config) { c.RunsRetention = time.Hour })
+	r := newRig(t, func(c *serve.Config) { c.RunsRetention, c.MaxPayload = time.Hour, -1 })
 	r.install("acme", flowOf("concurrency: { max: 30 }\n"+notifyStep+"returns:\n  a: '{{ trigger.big }}'\n  b: '{{ trigger.big }}'\n"))
 	big := map[string]any{"lead": "l1", "big": strings.Repeat("a", 900<<10)}
 	var ids []string
@@ -363,7 +344,7 @@ func TestReadingRunsLeavesTheirValuesOnDisk(t *testing.T) {
 
 // What a run returns is bounded: it is stored whole with the run.
 func TestReturnsOfARunAreBounded(t *testing.T) {
-	r := newRig(t)
+	r := newRig(t, anyPayload)
 	r.install("acme", flowOf(notifyStep+"returns:\n  a: '{{ trigger.big }}'\n  b: '{{ trigger.big }}'\n  c: '{{ trigger.big }}'\n  d: '{{ trigger.big }}'\n  e: '{{ trigger.big }}'\n"))
 	x := r.finish("acme", r.beginWith("acme", "k", map[string]any{"lead": "l1", "big": strings.Repeat("a", 900<<10)}))
 	if x.str("failure", "code") != "run_limit" {

@@ -75,6 +75,10 @@ func (s *starter) Start(ctx context.Context, req StartRequest) (StartResult, err
 	if req.Trigger.Kind == "" {
 		req.Trigger.Kind, req.AnyKind = specrun.TriggerManual, true
 	}
+	// First: what is over its bound is neither read further nor stored.
+	if err := s.payload(req); err != nil {
+		return StartResult{}, err
+	}
 	if req.IdemKey != "" {
 		// Starts with one key take turns: the second must find the first's
 		// run, not lose to it for the group's slot.
@@ -108,10 +112,7 @@ func (s *starter) Start(ctx context.Context, req StartRequest) (StartResult, err
 			return StartResult{}, err
 		}
 		if values != nil {
-			if req.VarsChosen {
-				return StartResult{}, Errorf(CodeInvalidVar, "flow %s: its vars are the values it was applied with", fv.Name)
-			}
-			req.Vars = values
+			req.Vars = values // the only vars such a run has
 		}
 	}
 	f, err := spec.ParseFlow(bytes.NewReader(fv.Source), fv.Name+".yaml")
@@ -182,6 +183,27 @@ func (s *starter) Start(ctx context.Context, req StartRequest) (StartResult, err
 		return res, err
 	}
 	return res, nil
+}
+
+// payload refuses a trigger payload over the tenant's bound.
+func (s *starter) payload(req StartRequest) error {
+	if s.Limits == nil || len(req.Trigger.Payload) == 0 {
+		return nil
+	}
+	limits, err := s.Limits(req.Tenant)
+	if err != nil || limits.MaxPayload <= 0 {
+		return err
+	}
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(req.Trigger.Payload); err != nil {
+		return Wrap(CodeInputInvalid, err)
+	}
+	if n := b.Len() - 1; n > limits.MaxPayload { // Encode ends with a newline
+		return Errorf(CodePayloadTooLarge, "trigger payload: %d bytes, at most %d", n, limits.MaxPayload)
+	}
+	return nil
 }
 
 func (s *starter) afterCreate(ctx context.Context, run Run, dec GroupDecision) error {

@@ -42,4 +42,8 @@ type Services struct {
 	Gate        ActivationGate
 	Tasks       Tasks
 	Trust       Trust
+
+	// Admit, when set, is StarterDeps.Admit: the values of a version of a
+	// tenant whose flows are installed templates.
+	Admit func(tenant TenantID, v FlowVersion) (map[string]any, error)
 }

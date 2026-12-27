@@ -61,6 +61,7 @@ const (
 	CodeExpressionLimit      Code = "expression_limit" // an expression, or its values, passed a limit
 	CodeRunLimit             Code = "run_limit"        // a run passed its step, element or data limit
 	CodeRunCancelled         Code = "run_cancelled"
+	CodeRunAbandoned         Code = "run_abandoned" // the process stopped too often while working on it
 	CodeInternal             Code = "internal"
 	CodePlacementRefused     Code = "placement_refused"
 	CodeSecretNotFound       Code = "secret_not_found" // exit 3
@@ -81,6 +82,7 @@ const (
 	CodeInvalidFlow           Code = "invalid_flow"
 	CodeFlowNotTested         Code = "flow_not_tested" // activation needs a passing test of that exact version
 	CodeInvalidVar            Code = "invalid_var"
+	CodePayloadTooLarge       Code = "payload_too_large" // a trigger payload over a tenant's bound
 	CodeInvalidNode           Code = "invalid_node"
 	CodeInvalidDecision       Code = "invalid_decision"
 	CodeReservedKey           Code = "reserved_key"
@@ -174,11 +176,11 @@ func buildCodeTable() map[Code]codeInfo {
 	set(ExitGeneral, TransiencePermanent,
 		CodeRunFailed, CodeCheckFailed, CodeBudgetExceeded, CodeOutputInvalid, CodeInputInvalid,
 		CodeNodeReportedFailure, CodeUpstreamFailed, CodeStateTooLarge, CodeDecisionNotRecorded,
-		CodeUncertain, CodeTrustCapped, CodeUnresolvedRef, CodeEvalError, CodeExpressionLimit, CodeRunLimit, CodeRunCancelled,
+		CodeUncertain, CodeTrustCapped, CodeUnresolvedRef, CodeEvalError, CodeExpressionLimit, CodeRunLimit, CodeRunCancelled, CodeRunAbandoned,
 		CodeInternal, CodePlacementRefused, CodeIrreversibleUnsafe, CodeApprovalTimedOut)
 	set(ExitGeneral, TransienceTransient, CodeTimeout, CodeAdmissionUnavailable)
 	set(ExitUsage, TransiencePermanent,
-		CodeUsage, CodeSetInvalid, CodeDigestMismatch, CodeUnsupportedContract, CodeInvalidFlow, CodeFlowNotTested, CodeInvalidVar, CodeInvalidNode, CodeInvalidDecision, CodeReservedKey,
+		CodeUsage, CodeSetInvalid, CodeDigestMismatch, CodeUnsupportedContract, CodeInvalidFlow, CodeFlowNotTested, CodeInvalidVar, CodePayloadTooLarge, CodeInvalidNode, CodeInvalidDecision, CodeReservedKey,
 		CodeEngineNode, CodeEngineFeature, CodeConfirmationRequired, CodeTTYRequired,
 		CodeUnguardedIrreversible, CodePrivacyViolation, CodeCapabilityMismatch, CodeSyntaxError,
 		CodeUndeclaredRef, CodeUnknownFunction, CodeTypeError, CodeNotBoolean, CodeNotList,

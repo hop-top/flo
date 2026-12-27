@@ -88,6 +88,7 @@ func (s *Server) routes() {
 		"POST " + t + "/flows/{flow}/activate": s.activateFlow,
 		"POST " + t + "/flows/{flow}/pause":    s.pauseFlow,
 		"POST " + t + "/flows/{flow}/runs":     s.startRun,
+		"GET " + t + "/flows/{flow}/fires":     s.listFires,
 		"GET " + t + "/runs":                   s.listRuns,
 		"GET " + t + "/runs/{run}":             s.getRun,
 		"POST " + t + "/runs/{run}/cancel":     s.cancelRun,
@@ -316,6 +317,8 @@ func (s *Server) failure(err error) (int, errorBody) {
 		// The message may name files of the server.
 		s.log.Error("api: failed", "error", err)
 		return http.StatusInternalServerError, problem("internal", "internal error", core.TransienceUnknown)
+	case ce.Code == core.CodePayloadTooLarge:
+		return http.StatusRequestEntityTooLarge, body
 	case ce.Code == core.CodeStartRate:
 		return http.StatusTooManyRequests, body
 	case ce.Code == core.CodeStorageQuota:

@@ -65,6 +65,8 @@ func TestDocumentedLimits(t *testing.T) {
 	p := restrict.Policy{}.Limits()
 	code := map[string]int64{
 		"Template file":                                                 restrict.MaxDocumentBytes,
+		"Trigger payload, as compact JSON":                              serve.DefaultMaxPayload,
+		"Stops of the process while one run is at work":                 serve.MaxStops,
 		"Triggers of one template":                                      restrict.MaxTriggers,
 		"Schedules of a template fire at most every":                    int64(restrict.MinScheduleInterval),
 		"CEL cost of one expression when a template is read":            restrict.MaxDryCost,

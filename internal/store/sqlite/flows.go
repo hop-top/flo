@@ -130,10 +130,8 @@ func (s *FlowStore) GetVersion(ctx context.Context, tenant core.TenantID, name, 
 	if len(vs) == 0 {
 		return core.FlowVersion{}, flowNotFound(name)
 	}
-	for _, v := range vs { // newest first
-		if ref == "" || v.Hash == ref || v.Version == ref {
-			return v, nil
-		}
+	if v, ok := core.ChooseVersion(vs, ref); ok {
+		return v, nil
 	}
 	return core.FlowVersion{}, core.Errorf(core.CodeFlowNotFound, "flow %q has no version %q", name, ref)
 }
