@@ -29,6 +29,10 @@ flo api serve --listen 127.0.0.1:8787
 | `engine.activation_gate` (`FLO_ENGINE_ACTIVATION_GATE`) | `validated` here, `tested` elsewhere | `tested`: a passing `flow test` of the version |
 | `runs.retention` (`FLO_RUNS_RETENTION`) | `2160h` here, `0` elsewhere | finished runs of service tenants older than this are deleted; `0` keeps them |
 | `jobs.retention` | `runs.retention` here | |
+| `engine.pollers` (`FLO_ENGINE_POLLERS`) | `16` here, `4` elsewhere | workers |
+| `engine.tenant_share` (`FLO_ENGINE_TENANT_SHARE`) | a quarter of the workers with a platform pack | most jobs of one tenant at once |
+| `api.share_data_root` (`FLO_API_SHARE_DATA_ROOT`) | `false` | serve a data root holding tenants the API did not make |
+| `FLO_SECRETS_KEY` | none | PEM Ed25519 private key: encrypts service tenants' secrets at rest; environment only |
 
 `api`, `runs.retention` and `engine.activation_gate` cannot be set by a
 project config.
@@ -36,13 +40,24 @@ project config.
 **Service tenants.** A tenant made through the API is marked as such in its
 directory, and every `flo` process applies the mark. The API serves those
 tenants only; it never takes over one made by the CLI. Its secrets live in
-`<data root>/secrets/<tenant>/`, one file each, mode 0600, not encrypted, and
-are never read from the environment.
+`<data root>/secrets/<tenant>/`, one file each, mode 0600, and are never read
+from the environment.
+
+**Its own data root.** The service refuses to start on a data root where the
+CLI made a tenant, or applied or ran a flow in the default one: its engine
+would serve those jobs beside the customers'. Point `XDG_DATA_HOME` at an
+empty directory, or set `api.share_data_root=true`.
+
+**Secrets at rest.** Make a key with `openssl genpkey -algorithm ed25519` and
+pass it as `FLO_SECRETS_KEY`, to every `flo` process that opens the data root.
+Without it values are stored as they are. A secret written without the key,
+or with another, cannot be read: set it again.
 
 **What its flows may hold.** Steps that use an action of the platform pack,
 with `when`, `for_each`, `repeat`, `retry`, manual, schedule and event
 triggers, unrolling to at most 200 steps, reading `config.<platform pack>`
-only. Refused (`flow_restricted`), at apply and again when a run starts:
+only. Expressions, retries, fan-out, data and counts are limited per tenant:
+see the contract. Refused (`flow_restricted`), at apply and again when a run starts:
 `include`, `exec`, `agent`, `human`, sub-flows, `check`, calendar triggers, another
 `run_as`, built-in, bundle, plugin, command and other packs' nodes.
 
@@ -50,12 +65,17 @@ only. Refused (`flow_restricted`), at apply and again when a run starts:
 or an `idempotency_key`, is not `irreversible` and asks no approval (so no
 `*.send`, `*.delete`, `*.publish` capability), and calls an origin found in
 the pack's configuration (`config.<pack>.*`); redirects are not followed.
+Write the path literally and put inputs in it as placeholders: each is encoded
+as one segment or one query value, and none may choose the scheme or host.
 Give it `retry.max_attempts` of 2 or more: an action in flight when the
 process dies counts as an attempt.
 
 **Restart.** A killed process's runs are picked up once their claim expires
 (`engine.claim_ttl`, default 5m). Finished steps are not repeated; the
 interrupted one is sent again with the same `Idempotency-Key`.
+
+**Workers.** A tenant holds at most its share of them and tenants are served
+in turns; a retry's wait holds none.
 
 **Not offered.** Retrying a finished run, deleting a flow, webhook and
 calendar triggers, several replicas, TLS, metrics.
@@ -88,8 +108,9 @@ flo run cancel <run> --yes
 ```
 
 - `run create`: `--var name=value` (typed per the flow), `--var-file`,
-  `--idempotency-key` (same key and same vars and trigger payload: same run;
-  same key with others: `idempotency_key_reused`, exit 4), `--trigger-file` (trigger payload; `-` reads it from stdin),
+  `--idempotency-key` (a repeated key returns its run when the vars and trigger
+  payload given match or are left out; other values: `idempotency_key_reused`,
+  exit 4), `--trigger-file` (trigger payload; `-` reads it from stdin),
   `--version`, `--wait [--timeout]`. `--wait` needs a serving engine.
 - `flow test <flow>`: runs a stored version once in a sandbox (nothing reaches
   the real stores). Writes (`write-shared`, `irreversible`) are not executed:

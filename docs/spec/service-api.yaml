@@ -14,15 +14,59 @@ info:
     `Authorization: Bearer <service token>`.
 
     A flow may use actions of the platform pack only; anything else is
-    `flow_restricted`, at apply and again when a run starts. So are `include`
-    and a flow that unrolls to more than 200 steps. Its `config` namespace
-    holds the platform pack's settings only.
+    `flow_restricted`, at apply and again when a run starts. So are `include`,
+    a flow that unrolls to more than 200 steps, a `retry.max_attempts` over
+    10, a `retry.backoff` over 1h and a step `timeout` over 2m. Its `config`
+    namespace holds the platform pack's settings only. A flow that cannot be
+    read as a flow is `invalid_flow`, not `flow_restricted`.
+
+    Limits of one tenant's flows. A size is counted as the bytes of the
+    strings plus 8 for every value, a value held twice counting twice.
+
+    | Limit | Value | Over it |
+    |---|---|---|
+    | CEL cost of one rendering (an expression, or all of a `with`) | 1,000,000 units | `expression_limit` |
+    | Size built or returned by one rendering | 4 MiB | `expression_limit` |
+    | Rendered concurrency group | 1024 bytes | `expression_limit` |
+    | `format()` precision | 100 digits | refused at apply; a format read from a value: `eval_error` |
+    | Regular expression program | 10,000 instructions | `eval_error` |
+    | Elements of one `for_each` | 100 | `run_limit` |
+    | Step and element records of one run | 200 | `run_limit` |
+    | Step inputs, outputs and raw responses of one run | 32 MiB | `run_limit` |
+    | Attempts of a step | 10 | refused at apply; a node's own is cut to it |
+    | Wait before a retry, `Retry-After` included | 1h | refused at apply; else cut to it |
+    | Time of one attempt | 2m | refused at apply; a node's own is cut to it |
+    | Attempts of one run in flight | 4 | queued |
+    | Flows; versions of one flow | 100; 20 | `409 too_many` |
+    | Trigger fires kept; trigger event log | 1000; 4 MiB | oldest dropped |
+
+    An expression that reads nothing and passes a limit is refused at apply.
+    Others are told when they run: the start answers 422 (concurrency group),
+    or the run fails with the code.
+
+    Workers: one tenant's jobs take at most `engine.tenant_share` of them at
+    once (default a quarter of `engine.pollers`, which is 16 here, so 4), and
+    tenants with due jobs are served in turns. A retry's wait holds no worker
+    and survives a restart. So while the other tenants together leave a worker
+    free, a tenant's new run is claimed within twice `engine.interval`
+    (default 250ms), whatever one tenant's runs do. Four tenants filling
+    their shares at once can hold all 16 workers; no time is stated then.
+
+    A value from a run put into an action's URL path is one segment: every
+    character outside `A-Z a-z 0-9 - . _ ~` is percent-encoded. An empty
+    value, or one holding a `.` or `..` segment (split on `/` or `\`), fails
+    the step (`input_invalid`) without a call. A value in the query is one
+    value. A value may not choose the scheme or host (`flow_restricted`).
 
     Until the engine has finished starting (`/readyz`), every `/v1` call
     answers 503 `unavailable`.
 
     Request bodies are JSON (`Content-Type: application/json`), at most
-    1 MiB; unknown fields are refused. Timestamps are RFC 3339, UTC.
+    1 MiB; unknown fields are refused. Timestamps are RFC 3339, UTC. Every
+    `maxLength` of a request is counted in bytes of UTF-8, not characters.
+
+    A server handles 64 requests at once, 16 of one tenant; more answer 503
+    `unavailable`. A request has 20s of work. Headers are at most 16 KiB.
 
     Ids: tenant `^[a-z0-9][a-z0-9_-]{0,62}$`; flow name
     `^[a-z0-9][a-z0-9-]*$` (at most 128); run `run_` and 26 base32 characters;
@@ -56,13 +100,16 @@ paths:
         A tenant of the same data root that was not made by this API is
         never taken over (`tenant_unmanaged`).
       responses:
+        default: { $ref: "#/components/responses/Error" }
         "200": { description: Existed, content: { application/json: { schema: { $ref: "#/components/schemas/Tenant" } } } }
         "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Tenant" } } } }
         "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
     get:
       summary: The tenant
       responses:
+        default: { $ref: "#/components/responses/Error" }
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Tenant" } } } }
         "404": { $ref: "#/components/responses/Error" }
     delete:
@@ -71,6 +118,7 @@ paths:
         Running steps of the tenant are interrupted. Irreversible. A repeat
         answers 204.
       responses:
+        default: { $ref: "#/components/responses/Error" }
         "204": { description: Gone }
         "409": { $ref: "#/components/responses/Error" }
 
@@ -90,12 +138,14 @@ paths:
               required: [value]
               properties: { value: { type: string, minLength: 1, maxLength: 8192 } }
       responses:
+        default: { $ref: "#/components/responses/Error" }
         "204": { description: Stored }
         "400": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
     delete:
       summary: Delete a secret; a missing one is not an error
       responses:
+        default: { $ref: "#/components/responses/Error" }
         "204": { description: Deleted }
         "404": { $ref: "#/components/responses/Error" }
 
@@ -118,26 +168,33 @@ paths:
               properties:
                 document: { type: string, maxLength: 262144, description: "flow.yaml, YAML or JSON text" }
       responses:
+        default: { $ref: "#/components/responses/Error" }
         "200": { description: Version already stored, content: { application/json: { schema: { $ref: "#/components/schemas/Applied" } } } }
         "201": { description: New version, content: { application/json: { schema: { $ref: "#/components/schemas/Applied" } } } }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        "409": { description: "`too_many`: flows of the tenant, or versions of the flow", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "422": { $ref: "#/components/responses/Error" }
     get:
-      summary: Summaries of the tenant's flows, all or the named ones
+      summary: Summaries of the tenant's flows, all in pages or the named ones
       parameters:
         - { name: name, in: query, explode: true, schema: { type: array, maxItems: 50, items: { type: string } } }
+        - { name: limit, in: query, description: "without `name`: page size", schema: { type: integer, minimum: 1, maximum: 50, default: 50 } }
+        - { name: cursor, in: query, description: "without `name`: `next_cursor` of the previous page; flows come in name order", schema: { type: string } }
       responses:
+        default: { $ref: "#/components/responses/Error" }
         "200":
           description: OK
           content:
             application/json:
               schema:
                 type: object
-                required: [flows, missing]
+                required: [flows, missing, next_cursor]
                 properties:
+                  next_cursor: { type: [string, "null"], description: "null on the last page, and with `name`" }
                   flows: { type: array, items: { $ref: "#/components/schemas/Flow" } }
                   missing: { type: array, items: { type: string }, description: "asked names the tenant does not have" }
+        "400": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
 
   /v1/tenants/{tenant}/flows/{flow}/activate:
@@ -148,6 +205,7 @@ paths:
       summary: Make a version the one new runs start on; idempotent
       requestBody: { $ref: "#/components/requestBodies/Version" }
       responses:
+        default: { $ref: "#/components/responses/Error" }
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/StateChange" } } } }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
@@ -162,6 +220,7 @@ paths:
       description: A version other than the active one is refused (`flow_version_conflict`).
       requestBody: { $ref: "#/components/requestBodies/Version" }
       responses:
+        default: { $ref: "#/components/responses/Error" }
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/StateChange" } } } }
         "404": { $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
@@ -173,11 +232,12 @@ paths:
     post:
       summary: Start a run of the active version
       description: |
-        `idempotency_key` is required. The same key with the same inputs
-        (`vars`, `trigger.kind`, `trigger.event_id`, `trigger.payload`)
-        returns the first run, also after the flow was paused or changed.
-        The same key with other inputs is refused
-        (`idempotency_key_reused`). Keys are per tenant and flow, and are
+        `idempotency_key` is required. A repeat of a key returns its first
+        run, also after the flow was paused or changed. What the repeat gives
+        must match that run: each var it names, `trigger.kind`,
+        `trigger.event_id` and `trigger.payload`; else it is refused
+        (`idempotency_key_reused`). What it leaves out is not compared, so
+        the key alone returns the run. Keys are per tenant and flow, and are
         forgotten when the run is purged.
       requestBody:
         required: true
@@ -198,6 +258,7 @@ paths:
                     event_id: { type: string, maxLength: 200 }
                     payload: { type: object, description: "read by the flow as trigger.<key>" }
       responses:
+        default: { $ref: "#/components/responses/Error" }
         "200":
           description: The key already had a run, or the flow's overlap rule skipped this start
           content: { application/json: { schema: { $ref: "#/components/schemas/Started" } } }
@@ -206,6 +267,11 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Started" } } }
         "400": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        "422":
+          description: |
+            `eval_error`, `unresolved_ref` or `expression_limit` of the
+            concurrency group, `input_invalid`
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
           description: |
             `flow_not_active`, `idempotency_key_reused`, or
@@ -229,6 +295,7 @@ paths:
             a run.
           schema: { type: string }
       responses:
+        default: { $ref: "#/components/responses/Error" }
         "200":
           description: OK
           content:
@@ -249,6 +316,7 @@ paths:
     get:
       summary: One run with its steps
       responses:
+        default: { $ref: "#/components/responses/Error" }
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/RunDetail" } } } }
         "404": { $ref: "#/components/responses/Error" }
 
@@ -259,6 +327,7 @@ paths:
     post:
       summary: Ask a run to stop; idempotent, a finished run is unchanged
       responses:
+        default: { $ref: "#/components/responses/Error" }
         "200": { description: The run as it stands, content: { application/json: { schema: { $ref: "#/components/schemas/Run" } } } }
         "404": { $ref: "#/components/responses/Error" }
 
@@ -288,12 +357,15 @@ components:
     Error:
       description: |
         Error. 400 `usage`, `invalid_var`; 401 `unauthorized`; 403
-        `grant_denied`; 404 `not_found`, `tenant_not_found`, `flow_not_found`,
-        `run_not_found`; 405 `method_not_allowed`; 409 `tenant_unmanaged`,
-        `flow_not_active`, `flow_version_conflict`, `idempotency_key_reused`; 413 `body_too_large`; 415
-        `unsupported_media_type`; 422 `invalid_flow`, `flow_restricted` and
-        other validation codes; 503 `unavailable`; 500 `internal`. 401 is
-        answered before anything is looked up.
+        `grant_denied`; 404 `not_found`, `tenant_not_found` (also while the
+        tenant is being purged), `flow_not_found`, `run_not_found`; 405
+        `method_not_allowed`; 409 `tenant_unmanaged`, `flow_not_active`,
+        `flow_version_conflict`, `idempotency_key_reused`, `too_many`; 413
+        `body_too_large`; 415 `unsupported_media_type`; 422 `invalid_flow`,
+        `flow_restricted`, `node_not_found`, `expression_limit`,
+        `eval_error`, `unresolved_ref`, `input_invalid` and other validation
+        codes; 503 `unavailable`; 500 `internal`. 401 is answered before
+        anything is looked up.
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
@@ -389,7 +461,8 @@ components:
             `node_reported_failure`, `secret_not_found`, `grant_denied`,
             `admission_denied`, `flow_restricted`, `eval_error`,
             `unresolved_ref`, `budget_exceeded`, `state_too_large`,
-            `node_not_found`, `invalid_flow`, `run_cancelled`, `internal`.
+            `node_not_found`, `invalid_flow`, `run_cancelled`, `internal`,
+            `expression_limit`, `run_limit`.
             Treat an unknown code as a general failure.
         class: { type: string, enum: [transient, permanent, unknown] }
         message: { type: string }
@@ -437,7 +510,7 @@ components:
         index: { type: integer, description: "element of a for_each step" }
         action: { type: string }
         status: { type: string, enum: [pending, running, waiting, succeeded, failed, skipped, cancelled] }
-        reason: { type: string, description: "why skipped, waiting or cancelled" }
+        reason: { type: string, description: "why skipped, waiting or cancelled; `retry_backoff`: waiting for its next attempt, the run stays `running`" }
         attempts: { type: integer }
         started_at: { type: [string, "null"], format: date-time }
         finished_at: { type: [string, "null"], format: date-time }
