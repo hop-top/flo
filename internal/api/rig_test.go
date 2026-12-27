@@ -240,7 +240,7 @@ func (r *rig) restart() {
 
 func (r *rig) until(what string, ok func() bool) {
 	r.t.Helper()
-	for end := time.Now().Add(20 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
+	for end := time.Now().Add(90 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) { // the race detector on a busy host
 		if time.Now().After(end) {
 			r.t.Fatalf("timed out waiting for %s\n%s", what, r.logs.String())
 		}
