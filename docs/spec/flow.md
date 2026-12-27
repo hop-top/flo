@@ -291,6 +291,11 @@ Defaults: 100,000,000 cost units and 64 MiB; a service tenant has less
 when a run starts, so it reads `trigger` and vars only, and is at most 1024
 bytes. An expression that reads nothing is checked when the flow is validated.
 
+These limits guard against mistakes, not against an attacker: a function or
+an equality can run or allocate far past them before it is counted. A
+restricted tenant's expressions are instead held to a list of forms (the
+service API contract), and are refused with `expression_form` outside it.
+
 ### 4.4 Conditions (`when`, `until`)
 
 A condition is a CEL expression returning a boolean; the value may be

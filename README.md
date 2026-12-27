@@ -49,17 +49,34 @@ would serve those jobs beside the customers'. Point `XDG_DATA_HOME` at an
 empty directory, or set `api.share_data_root=true`.
 
 **Secrets at rest.** Make a key with `openssl genpkey -algorithm ed25519` and
-pass it as `FLO_SECRETS_KEY`, to every `flo` process that opens the data root.
-Without it values are stored as they are. A secret written without the key,
-or with another, cannot be read: set it again.
+pass it as `FLO_SECRETS_KEY`, to every `flo` process that serves the data
+root. Without it values are stored as they are. Giving a key to a data root of
+plain secrets seals them once, at start, and leaves a sealed check value in
+`<data root>/secrets.check`. From then on a start with no key, or another one,
+stops with an error. A key cannot be changed or removed; a lost one means
+removing `secrets.check` and setting every secret again.
 
 **What its flows may hold.** Steps that use an action of the platform pack,
 with `when`, `for_each`, `repeat`, `retry`, manual, schedule and event
 triggers, unrolling to at most 200 steps, reading `config.<platform pack>`
-only. Expressions, retries, fan-out, data and counts are limited per tenant:
-see the contract. Refused (`flow_restricted`), at apply and again when a run starts:
+only. Retries, fan-out, data and counts are limited per tenant: see the
+contract. Refused (`flow_restricted`), at apply and again when a run starts:
 `include`, `exec`, `agent`, `human`, sub-flows, `check`, calendar triggers, another
 `run_as`, built-in, bundle, plugin, command and other packs' nodes.
+
+**Expressions.** A service tenant's expressions use a short list of forms:
+reading values, comparing them with scalars, boolean logic, arithmetic and a
+few string tests. No macros, regular expressions or list-building functions.
+Anything else is `expression_form`. The list and the reasons it is enough are
+in the contract. Node specs of the platform pack are the operator's and use
+the whole language.
+
+**The operator's own tenants** (made by the CLI) use the whole language under
+a cost and a size limit per rendering. Those limits are a safeguard against
+mistakes, not against an attacker: some functions can run or allocate far past
+them before they are counted. Do not let a customer write such a flow. Full
+expressions written by customers would need a process of their own with its
+own memory limit.
 
 **What a platform action must be.** An `http` node that declares `idempotent`
 or an `idempotency_key`, is not `irreversible` and asks no approval (so no
@@ -77,7 +94,7 @@ interrupted one is sent again with the same `Idempotency-Key`.
 **Workers.** A tenant holds at most its share of them and tenants are served
 in turns; a retry's wait holds none.
 
-**Not offered.** Retrying a finished run, deleting a flow, webhook and
+**Not offered.** Retrying a finished run, webhook and
 calendar triggers, several replicas, TLS, metrics.
 
 ## Running flows

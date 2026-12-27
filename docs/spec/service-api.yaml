@@ -20,29 +20,69 @@ info:
     namespace holds the platform pack's settings only. A flow that cannot be
     read as a flow is `invalid_flow`, not `flow_restricted`.
 
+    **Expressions** of a service tenant's flow use the forms below and no
+    other, checked on the parsed and type-checked text at apply, when a run
+    starts and when it is run. Anything else is `expression_form`, and the
+    message names the form.
+
+    - Literals of scalars.
+    - Reading a variable, a field, or an index by a constant: of `trigger`,
+      `vars` (also by bare name), `steps`, `results`, `state`, `config`,
+      `run`, `in`, and of `item`, `index` and `result` where they are bound.
+      A namespace is read by field, never as a whole.
+    - `has()`.
+    - `!`, `&&`, `||`, the conditional, `<`, `<=`, `>`, `>=`.
+    - `==` and `!=` where one side is a scalar by its text (a literal, a
+      conversion, arithmetic, a comparison); the other may be a value read or
+      a literal list. Two values read are not compared: write
+      `string(a) == b`.
+    - `in`, with a literal list of scalar literals on the right.
+    - `-`, `*`, `/`, `%` on numbers; `+` where one side is a number by its
+      text. A template joins text; `+` does not.
+    - `startsWith`, `endsWith`, `contains`, with a literal string argument.
+    - `int()`, `uint()`, `double()`, `string()`, `bool()`.
+
+    So there are no comprehensions or macros but `has()`, no regular
+    expressions, no `size()`, no `dyn()`, no function of the CEL extension
+    libraries, no list or map literal other than beside `==`, `!=` and `in`,
+    and no index computed from a value. `for_each` is one placeholder that
+    reads a list. A `when` is always CEL here: the recipe 0.1 comparison,
+    loose between text and numbers, is not read. An expression of N parts does at most N operations, each at
+    most linear in the size of what it reads; a string a run reads is a
+    request, a response of an action or a state value, at most 1 MiB.
+
     Limits of one tenant's flows. A size is counted as the bytes of the
     strings plus 8 for every value, a value held twice counting twice.
 
     | Limit | Value | Over it |
     |---|---|---|
+    | Flow document | 256 KiB | refused |
+    | Text of one expression | 1024 bytes | `expression_form` |
+    | Parts (literals, names, fields, operators) of one expression | 100 | `expression_form` |
+    | Expressions of one flow | 500 | `expression_form` |
     | CEL cost of one rendering (an expression, or all of a `with`) | 1,000,000 units | `expression_limit` |
     | Size built or returned by one rendering | 4 MiB | `expression_limit` |
     | Rendered concurrency group | 1024 bytes | `expression_limit` |
-    | `format()` precision | 100 digits | refused at apply; a format read from a value: `eval_error` |
-    | Regular expression program | 10,000 instructions | `eval_error` |
     | Elements of one `for_each` | 100 | `run_limit` |
+    | Steps a flow unrolls to | 200 | `flow_restricted` |
     | Step and element records of one run | 200 | `run_limit` |
-    | Step inputs, outputs and raw responses of one run | 32 MiB | `run_limit` |
+    | Data one run keeps: step inputs, outputs, raw responses, element items, returns, state writes and its state snapshot | 32 MiB | `run_limit` |
+    | Returns of one version | 50 | `flow_restricted` |
+    | State keys of one version | 50 | `flow_restricted` |
+    | State keys of one flow, over all runs and versions | 100 | `state_too_large` |
+    | State of one flow, over all runs and versions | 4 MiB | `state_too_large` |
+    | One state value | 1 MiB | `state_too_large` |
+    | Response body of an action | 1 MiB | cut |
     | Attempts of a step | 10 | refused at apply; a node's own is cut to it |
     | Wait before a retry, `Retry-After` included | 1h | refused at apply; else cut to it |
     | Time of one attempt | 2m | refused at apply; a node's own is cut to it |
     | Attempts of one run in flight | 4 | queued |
-    | Flows; versions of one flow | 100; 20 | `409 too_many` |
-    | Trigger fires kept; trigger event log | 1000; 4 MiB | oldest dropped |
+    | Flows of a tenant | 100 | `409 too_many` |
+    | Versions of one flow | 20 | the oldest one not active and with no run on record is removed; none: `409 too_many` |
+    | Trigger fires kept | 1000 | oldest dropped |
+    | Trigger event log | 4 MiB | oldest dropped |
 
-    An expression that reads nothing and passes a limit is refused at apply.
-    Others are told when they run: the start answers 422 (concurrency group),
-    or the run fails with the code.
+    A step's own `budget` counts over all its attempts.
 
     Workers: one tenant's jobs take at most `engine.tenant_share` of them at
     once (default a quarter of `engine.pollers`, which is 16 here, so 4), and
@@ -54,8 +94,9 @@ info:
 
     A value from a run put into an action's URL path is one segment: every
     character outside `A-Z a-z 0-9 - . _ ~` is percent-encoded. An empty
-    value, or one holding a `.` or `..` segment (split on `/` or `\`), fails
-    the step (`input_invalid`) without a call. A value in the query is one
+    value, one holding a `.` or `..` segment (split on `/` or `\`), or one
+    holding `%2e`, `%2f` or `%5c` in either case, fails the step
+    (`input_invalid`) without a call. A value in the query is one
     value. A value may not choose the scheme or host (`flow_restricted`).
 
     Until the engine has finished starting (`/readyz`), every `/v1` call
@@ -116,7 +157,12 @@ paths:
       summary: Purge the tenant (flows, runs, logs, jobs, secrets, files)
       description: |
         Running steps of the tenant are interrupted. Irreversible. A repeat
-        answers 204.
+        answers 204. A delete takes the tenant that was there when it
+        arrived: a repeat that is still in flight when the tenant has been
+        removed and made again leaves the new one alone. While a tenant is
+        being removed, every other call for it answers 404
+        `tenant_not_found`, `PUT` included: send it again after the delete
+        has answered.
       responses:
         default: { $ref: "#/components/responses/Error" }
         "204": { description: Gone }
@@ -156,7 +202,9 @@ paths:
       description: |
         Validates, checks the restricted-flow rules and grants, and stores a
         new version (state `draft`) when the bytes are new. The same bytes are
-        the same version. Applying does not activate.
+        the same version. Applying does not activate. A flow holding 20
+        versions gives up its oldest one that is not active and has no run on
+        record; a removed version can no longer be activated or paused.
       requestBody:
         required: true
         content:
@@ -196,6 +244,23 @@ paths:
                   missing: { type: array, items: { type: string }, description: "asked names the tenant does not have" }
         "400": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+
+  /v1/tenants/{tenant}/flows/{flow}:
+    parameters:
+      - { $ref: "#/components/parameters/tenant" }
+      - { $ref: "#/components/parameters/flow" }
+    delete:
+      summary: Delete a flow that is not active; a missing one is not an error
+      description: |
+        Removes its versions, state and triggers. Its finished runs stay, and
+        a repeat of a key with no `vars` still answers with its run. Pause an
+        active flow first (`flow_active`); a flow with a run not yet finished
+        is kept (`flow_in_use`).
+      responses:
+        default: { $ref: "#/components/responses/Error" }
+        "204": { description: Gone }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
 
   /v1/tenants/{tenant}/flows/{flow}/activate:
     parameters:
@@ -360,9 +425,11 @@ components:
         `grant_denied`; 404 `not_found`, `tenant_not_found` (also while the
         tenant is being purged), `flow_not_found`, `run_not_found`; 405
         `method_not_allowed`; 409 `tenant_unmanaged`, `flow_not_active`,
-        `flow_version_conflict`, `idempotency_key_reused`, `too_many`; 413
+        `flow_version_conflict`, `idempotency_key_reused`, `too_many`,
+        `flow_active`, `flow_in_use`; 413
         `body_too_large`; 415 `unsupported_media_type`; 422 `invalid_flow`,
-        `flow_restricted`, `node_not_found`, `expression_limit`,
+        `flow_restricted`, `expression_form`, `node_not_found`,
+        `expression_limit`,
         `eval_error`, `unresolved_ref`, `input_invalid` and other validation
         codes; 503 `unavailable`; 500 `internal`. 401 is answered before
         anything is looked up.
@@ -462,7 +529,7 @@ components:
             `admission_denied`, `flow_restricted`, `eval_error`,
             `unresolved_ref`, `budget_exceeded`, `state_too_large`,
             `node_not_found`, `invalid_flow`, `run_cancelled`, `internal`,
-            `expression_limit`, `run_limit`.
+            `expression_limit`, `expression_form`, `run_limit`.
             Treat an unknown code as a general failure.
         class: { type: string, enum: [transient, permanent, unknown] }
         message: { type: string }
