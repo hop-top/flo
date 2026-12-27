@@ -174,12 +174,8 @@ type StartRequest struct {
 	// the active version.
 	Version string
 	// Vars are the bound, typed vars.
-	Vars map[string]any
-	// VarsChosen says the caller chose some of them, rather than leaving the
-	// flow's defaults: refused where a flow's vars are the values it was
-	// applied with.
-	VarsChosen bool
-	Trigger    TriggerInfo
+	Vars    map[string]any
+	Trigger TriggerInfo
 	// IdemKey is the run key: a second start with it returns the first run.
 	IdemKey string
 	// StrictKey refuses (idempotency_key_reused) an IdemKey that already has

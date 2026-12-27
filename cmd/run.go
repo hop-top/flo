@@ -401,13 +401,27 @@ func startRequest(ctx context.Context, s *core.Services, tenant core.TenantID, c
 	if err != nil {
 		return core.StartRequest{}, err //nolint:wrapcheck // *core.Error
 	}
+	// A tenant whose flows are installed templates runs the values it applied:
+	// no var is asked for, and the stored document is checked before it is
+	// read.
+	var values map[string]any
+	if s.Admit != nil {
+		if values, err = s.Admit(tenant, fv); err != nil {
+			return core.StartRequest{}, err //nolint:wrapcheck // *core.Error
+		}
+	}
 	f, err := cel.ParseFlow(bytes.NewReader(fv.Source), fv.Name+".yaml")
 	if err != nil {
 		return core.StartRequest{}, core.Wrap(core.CodeInvalidFlow, err)
 	}
-	vars, err := specrun.ResolveVars(f, provided)
-	if err != nil {
-		return core.StartRequest{}, core.Wrap(core.CodeInvalidVar, err).WithSuggestion("--var name=value, typed per the flow's vars")
+	vars := values
+	switch {
+	case values == nil:
+		if vars, err = specrun.ResolveVars(f, provided); err != nil {
+			return core.StartRequest{}, core.Wrap(core.CodeInvalidVar, err).WithSuggestion("--var name=value, typed per the flow's vars")
+		}
+	case len(provided) > 0:
+		return core.StartRequest{}, core.Errorf(core.CodeInvalidVar, "flow %s: its vars are the values it was applied with", fv.Name)
 	}
 	runAs := f.RunAs
 	if runAs == "" {
@@ -422,7 +436,7 @@ func startRequest(ctx context.Context, s *core.Services, tenant core.TenantID, c
 			WithSuggestion("flo grant set " + caller + " profile.use:" + runAs)
 	}
 	return core.StartRequest{
-		Tenant: tenant, Flow: a.flow, Version: fv.Hash, Vars: vars, VarsChosen: len(provided) > 0,
+		Tenant: tenant, Flow: a.flow, Version: fv.Hash, Vars: vars,
 		Trigger: core.TriggerInfo{Kind: specrun.TriggerManual, Payload: payload}, IdemKey: a.key, StrictKey: true, StartedBy: caller, Record: a.record,
 	}, nil
 }

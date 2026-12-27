@@ -34,6 +34,8 @@ type RunLimits struct {
 	MaxStateBytes int
 	// MaxParallel bounds the attempts in flight in one run.
 	MaxParallel int
+	// MaxPayload is the most bytes of a trigger payload, as compact JSON.
+	MaxPayload int
 	// PinVersion refuses a run of a version deleted since it was read.
 	PinVersion bool
 	// YieldRetries gives the worker back during the wait before a retry: the

@@ -342,6 +342,9 @@ type Job struct {
 	Payload     []byte // JSON
 	Attempt     int    // 1-based
 	ScheduledAt time.Time
+	// Expired is how many claims under the job's key ran out: the process
+	// stopped while at work on it.
+	Expired int
 }
 
 // JobInfo is a job and its status.

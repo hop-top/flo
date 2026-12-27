@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -227,4 +228,84 @@ func TestAPITokenFromSecretFile(t *testing.T) {
 	if status, body := s.do("PUT", "/v1/tenants/acme", ""); status != 201 {
 		t.Fatalf("PUT = %d %v", status, body)
 	}
+}
+
+// A run that stops the process is given up after three times: `flo api serve`
+// is killed with the action in flight, again and again.
+func TestRunThatStopsTheServiceIsGivenUp(t *testing.T) {
+	var calls atomic.Int32
+	held := make(chan struct{})
+	platform := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Lead string }
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Lead == "bad" {
+			calls.Add(1)
+			<-held
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer platform.Close()
+	defer close(held)
+
+	e := newEnv(t, "FLO_ENGINE_CLAIM_TTL=1s", "FLO_API_PACK=platform", "FLO_API_TOKEN="+apiToken,
+		"FLO_PACKS_PLATFORM_URL="+platform.URL)
+	e.installPack("platform")
+	templates := filepath.Join(e.root(), "packs", "platform", "templates")
+	if err := os.MkdirAll(templates, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	flow := `flow: one
+version: 1.0.0
+steps:
+  - id: a
+    uses: platform/notify@1
+    with: { lead: "{{ trigger.lead }}" }
+    retry: { max_attempts: 10, backoff: 1s }
+`
+	if err := os.WriteFile(filepath.Join(templates, "one.yaml"), []byte(flow), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := e.startAPI()
+	for _, c := range [][3]string{
+		{"PUT", "/v1/tenants/acme", ""},
+		{"PUT", "/v1/tenants/acme/secrets/brand_key", `{"value":"k"}`},
+		{"POST", "/v1/tenants/acme/flows", `{"template":"one","version":"1.0.0"}`},
+		{"POST", "/v1/tenants/acme/flows/one/activate", ""},
+	} {
+		if status, body := s.do(c[0], c[1], c[2]); status >= 300 {
+			t.Fatalf("%s %s = %d %v", c[0], c[1], status, body)
+		}
+	}
+	start := func(s *service, lead string) string {
+		status, body := s.do("POST", "/v1/tenants/acme/flows/one/runs", `{"idempotency_key":"`+lead+`","trigger":{"payload":{"lead":"`+lead+`"}}}`)
+		if status != 201 {
+			t.Fatalf("start = %d %v", status, body)
+		}
+		return body["run"].(map[string]any)["id"].(string)
+	}
+	id := start(s, "bad")
+	for stop := int32(1); stop <= 3; stop++ {
+		eventuallyWithin(t, 40*time.Second, "the action to be in flight", func() bool { return calls.Load() == stop })
+		s.kill()
+		time.Sleep(1500 * time.Millisecond) // past the claim's life
+		s = e.startAPI()
+	}
+	var last map[string]any
+	eventuallyWithin(t, 40*time.Second, "the run to end", func() bool {
+		_, last = s.do("GET", "/v1/tenants/acme/runs/"+id, "")
+		return last["status"] == "failed" || calls.Load() > 3
+	})
+	failure, _ := last["failure"].(map[string]any)
+	if calls.Load() != 3 || last["status"] != "failed" || failure["code"] != "run_abandoned" {
+		t.Fatalf("after three stops: %d calls, %v", calls.Load(), last)
+	}
+	if steps := last["steps"].([]any); steps[0].(map[string]any)["status"] != "cancelled" {
+		t.Fatalf("steps: %v", steps)
+	}
+	other := start(s, "good")
+	eventually(t, "another run", func() bool {
+		_, b := s.do("GET", "/v1/tenants/acme/runs/"+other, "")
+		return b["status"] == "succeeded"
+	})
 }

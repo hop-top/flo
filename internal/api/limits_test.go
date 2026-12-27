@@ -54,7 +54,7 @@ func (r *rig) healthy(key string, within time.Duration) {
 // builds and by what it costs, each with its own code, and the process serves
 // on.
 func TestExpressionLimits(t *testing.T) {
-	r := newRig(t)
+	r := newRig(t, anyPayload)
 	r.install("other", flowOf(notifyStep))
 	r.want(201, "PUT", "/v1/tenants/acme", nil)
 	r.want(204, "PUT", "/v1/tenants/acme/secrets/brand_key", map[string]any{"value": "key-of-acme"})
@@ -196,7 +196,7 @@ func TestForEachIsBounded(t *testing.T) {
 
 // What a run holds of inputs and outputs is bounded.
 func TestRunDataIsBounded(t *testing.T) {
-	r := newRig(t)
+	r := newRig(t, anyPayload)
 	r.install("acme", flowOf("steps:\n  - id: a\n    uses: platform/notify@1\n    for_each: '{{ trigger.items }}'\n    with: { lead: '{{ trigger.lead }}' }\n"))
 	// 40 elements of 900 KiB: over 32 MiB
 	x := r.finish("acme", r.beginWith("acme", "k", map[string]any{"lead": strings.Repeat("a", 900<<10), "items": numbers(40)}))

@@ -371,6 +371,7 @@ func tenantLimits(root *kitcli.Root, cfg *serve.Config) error {
 		{"FLO_API_STORAGE_QUOTA", configStorageQuota, func(n int64) { cfg.StorageQuota = n }},
 		{"FLO_API_START_RATE", configStartRate, func(n int64) { cfg.StartRate = int(n) }},
 		{"FLO_API_START_BURST", configStartBurst, func(n int64) { cfg.StartBurst = int(n) }},
+		{"FLO_API_MAX_PAYLOAD", configMaxPayload, func(n int64) { cfg.MaxPayload = int(n) }},
 	} {
 		raw := setting(root, l.env, l.key)
 		if raw == "" {

@@ -3,6 +3,8 @@ package jobs
 import (
 	"cmp"
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -178,6 +180,11 @@ func (g *gate) claim(ctx context.Context, worker string) (*job.Job, error) {
 	return nil, nil //nolint:nilnil // kit's "no job"
 }
 
+// ReleaseStaleClaims goes through the queue, which counts what it releases.
+func (g *gate) ReleaseStaleClaims(ctx context.Context) (int, error) {
+	return g.q.ReleaseStaleClaims(ctx)
+}
+
 func (g *gate) Complete(ctx context.Context, id string, result any) error {
 	defer g.settle(id)
 	j, _ := g.Get(ctx, id)
@@ -284,6 +291,10 @@ func (w *Worker) wrap(hctx context.Context, h core.JobHandler) func(context.Cont
 		stop := w.heartbeat(kj.ID)
 		defer stop()
 		info := toInfo(&kj)
+		if err := w.q.db.QueryRowContext(hctx, `SELECT expired FROM flo_job_keys WHERE job_id = ?`, kj.ID).
+			Scan(&info.Expired); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return internal(err)
+		}
 		return h(hctx, info.Job)
 	}
 }

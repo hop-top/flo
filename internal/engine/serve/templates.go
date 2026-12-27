@@ -174,6 +174,15 @@ func (e *Engine) checkTemplate(pack string, data []byte) (*Template, error) {
 	if err := violation(policy.Document(fl)); err != nil {
 		return nil, err
 	}
+	none := &spec.DirLocator{} // nothing to include
+	steps, err := spec.Expand(fl, none)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // the caller names the file
+	}
+	// Before the type check: a form that is not listed is named as such.
+	if err := cel.CheckForms(fl, steps); err != nil {
+		return nil, err //nolint:wrapcheck // the caller names the file
+	}
 	if err := cel.Validate(fl); err != nil {
 		return nil, err //nolint:wrapcheck // the caller names the file
 	}
@@ -185,16 +194,11 @@ func (e *Engine) checkTemplate(pack string, data []byte) (*Template, error) {
 	if err != nil {
 		return nil, err
 	}
-	none := &spec.DirLocator{} // nothing to include
 	caps := capabilitiesOf(fl, loc, none)
 	view := grantView{e.Config.Engine: caps}
 	rep := reportOf(fl, flowcheck.Check(fl, flowcheck.Options{Nodes: loc, Flows: none, Grants: view, LocalHosts: e.localHosts}))
 	if err := rep.Err(); err != nil {
 		return nil, err
-	}
-	steps, err := spec.Expand(fl, none)
-	if err != nil {
-		return nil, err //nolint:wrapcheck // the caller names the file
 	}
 	if err := violation(policy.Flow(fl, steps, func(ref string) (*node.Spec, string, string, error) {
 		n, err := loc.Locate(ref)
@@ -329,14 +333,20 @@ type Described struct {
 	Triggers, Actions []string
 }
 
-// Describe returns what is known of a service tenant's version.
+// Describe returns what is known of a service tenant's version. It reads the
+// bytes stored to tell whether they are the template's, never as a flow.
 func (e *Engine) Describe(tenant core.TenantID, v core.FlowVersion) (Described, error) {
 	out := Described{Triggers: []string{}, Actions: []string{}}
 	c, err := e.catalogOf(tenant)
 	if err != nil || c == nil {
 		return out, err
 	}
-	if t := c.hash(v.Hash); t != nil && t.Name == v.Name {
+	source, err := e.Store.Source(context.Background(), tenant, v.Name, v.Hash)
+	if err != nil {
+		return out, err //nolint:wrapcheck // *core.Error
+	}
+	v.Source = source
+	if t, err := e.installed(tenant, v); err == nil {
 		out = Described{Installed: true, Triggers: t.Triggers, Actions: t.Actions}
 	}
 	return out, nil
@@ -381,6 +391,9 @@ func (e *Engine) ApplyTemplate(ctx context.Context, tenant core.TenantID, name, 
 			return ApplyResult{}, err //nolint:wrapcheck // *core.Error
 		}
 		v.Values = given
+	}
+	if err := e.Store.MarkApplied(ctx, tenant, t.Name, t.Hash); err != nil {
+		return ApplyResult{}, err //nolint:wrapcheck // *core.Error
 	}
 	return ApplyResult{Version: v, Created: created, Report: t.checked.Report}, nil
 }

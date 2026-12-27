@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"sync"
 	"time"
 
 	"hop.top/kit/go/runtime/domain"
@@ -53,6 +54,8 @@ type Queue struct {
 	eng  *durabletask.Engine
 	db   *sql.DB // the same file: the key table that dedupes enqueues
 	opts Options
+	// stale serializes ReleaseStaleClaims.
+	stale sync.Mutex
 }
 
 var _ core.Jobs = (*Queue)(nil)
@@ -72,6 +75,11 @@ CREATE INDEX IF NOT EXISTS flo_job_keys_job ON flo_job_keys (job_id);
 
 // rerunSchema adds when a flagged rerun is due.
 const rerunSchema = `ALTER TABLE flo_job_keys ADD COLUMN rerun_at INTEGER NOT NULL DEFAULT 0;`
+
+// expiredSchema counts the claims under a key that ran out: the process
+// stopped while at work on it. The count stays with the key from one
+// job to the next: a run's turns end between two stops (a retry's wait).
+const expiredSchema = `ALTER TABLE flo_job_keys ADD COLUMN expired INTEGER NOT NULL DEFAULT 0;`
 
 // Open opens (creating) the jobs database at path.
 func Open(path string, opts Options) (*Queue, error) {
@@ -102,9 +110,9 @@ func Open(path string, opts Options) (*Queue, error) {
 }
 
 func (q *Queue) migrate() error {
-	err := sqldb.Migrate(q.db, "flo_jobs_migrations", map[int]string{1: keySchema, 2: rerunSchema})
+	err := sqldb.Migrate(q.db, "flo_jobs_migrations", map[int]string{1: keySchema, 2: rerunSchema, 3: expiredSchema})
 	if err != nil {
-		err = sqldb.Migrate(q.db, "flo_jobs_migrations", map[int]string{1: keySchema, 2: rerunSchema})
+		err = sqldb.Migrate(q.db, "flo_jobs_migrations", map[int]string{1: keySchema, 2: rerunSchema, 3: expiredSchema})
 	}
 	if err != nil {
 		return fmt.Errorf("jobs migrate: %w", err)
@@ -123,6 +131,15 @@ func (q *Queue) ClaimTTL() time.Duration { return q.opts.ClaimTTL }
 // ReleaseStaleClaims returns jobs whose claim expired (a killed worker) to
 // pending and reports how many.
 func (q *Queue) ReleaseStaleClaims(ctx context.Context) (int, error) {
+	// Counted and released as one, so that two pollers count a claim once.
+	q.stale.Lock()
+	defer q.stale.Unlock()
+	if _, err := q.db.ExecContext(ctx,
+		`UPDATE flo_job_keys SET expired = expired + 1 WHERE job_id IN
+			(SELECT id FROM jobs WHERE status = ? AND expires_at IS NOT NULL AND expires_at < ?)`,
+		string(job.StatusActive), q.opts.Clock.Now().UnixNano()); err != nil {
+		return 0, internal(err)
+	}
 	n, err := q.eng.ReleaseStaleClaims(ctx)
 	return n, internal(err)
 }

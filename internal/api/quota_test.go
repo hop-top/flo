@@ -56,6 +56,9 @@ func TestStorageQuotaPerTenant(t *testing.T) {
 	if y := r.do("PUT", base+"/secrets/other", map[string]any{"value": "v"}); y.Status != 507 {
 		t.Errorf("secret over quota: %d %s", y.Status, y.Raw)
 	}
+	if y := r.do("POST", base+"/flows", use("greet", map[string]any{"count": 2})); y.Status != 507 {
+		t.Errorf("apply over quota: %d %s", y.Status, y.Raw)
+	}
 	// Purging old runs frees it.
 	r.eng.Config.RunsRetention = time.Nanosecond
 	time.Sleep(time.Millisecond)

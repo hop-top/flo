@@ -339,6 +339,16 @@ func (f *Flows) Apply(ctx context.Context, tenant core.TenantID, caller string, 
 	if err != nil {
 		return ApplyResult{}, err //nolint:wrapcheck // port error passes through
 	}
+	// A service tenant's version applied here is its last too.
+	if f.template != nil {
+		if _, service, err := f.template(tenant, src); err != nil {
+			return ApplyResult{}, err
+		} else if service {
+			if err := f.store.MarkApplied(ctx, tenant, v.Name, v.Hash); err != nil {
+				return ApplyResult{}, err //nolint:wrapcheck // *core.Error
+			}
+		}
+	}
 	return ApplyResult{Version: v, Created: created, Report: ck.Report}, nil
 }
 

@@ -28,7 +28,7 @@ func purgeEngine(t *testing.T) *Engine {
 	if err := os.MkdirAll(templates, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	for name, body := range map[string]string{"f.yaml": kept, "s.yaml": scheduled, "v.yaml": valued} {
+	for name, body := range map[string]string{"f.yaml": kept, "s.yaml": scheduled, "v.yaml": valued, "r.yaml": required} {
 		if err := os.WriteFile(filepath.Join(templates, name), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -372,7 +372,7 @@ const valued = "flow: v\nversion: 1.0.0\nx-values: { who: { max_length: 8 } }\nv
 
 // A service tenant's run has the values its template was applied with, also
 // when the operator's own commands, which fill in a flow's defaults, start or
-// test it. Vars the operator chooses are refused.
+// test it.
 func TestOperatorStartsAServiceFlowWithItsValues(t *testing.T) {
 	e := purgeEngine(t)
 	ctx := context.Background()
@@ -397,13 +397,82 @@ func TestOperatorStartsAServiceFlowWithItsValues(t *testing.T) {
 	if res.Run.Vars["who"] != "bob" {
 		t.Fatalf("vars = %v", res.Run.Vars)
 	}
-	req.VarsChosen = true
-	if _, err := e.Services.Starter.Start(ctx, req); !core.IsCode(err, core.CodeInvalidVar) {
-		t.Fatalf("chosen vars: %v", err)
-	}
 	// its test runs with them too
 	got, err := e.TestFlow(ctx, "acme", TestRequest{Flow: "v", Ref: applied.Version.Hash, Caller: e.Config.Engine})
 	if err != nil {
 		t.Fatalf("flow test: %+v %v", got, err)
 	}
 }
+
+// Deleting a flow cancels a fire still queued for it.
+func TestDeletingAFlowCancelsItsQueuedFire(t *testing.T) {
+	e := purgeEngine(t)
+	ctx := context.Background()
+	if _, err := e.ProvisionTenant(ctx, "acme"); err != nil {
+		t.Fatal(err)
+	}
+	applied, err := e.ApplyTemplate(ctx, "acme", "s", "1.0.0", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Flows.SetState(ctx, "acme", e.Config.Engine, "s", "", core.FlowActive); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := e.Services.Triggers.ListTriggers(ctx, "acme", "s")
+	if err != nil || len(recs) != 1 || recs[0].NextJob == "" {
+		t.Fatalf("triggers: %+v %v", recs, err)
+	}
+	// paused without its triggers being stopped, as a fault would leave it
+	if _, err := e.Services.Flows.SetState(ctx, "acme", "s", applied.Version.Hash, core.FlowPaused, e.Config.Clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Flows.Delete(ctx, "acme", "s"); err != nil {
+		t.Fatal(err)
+	}
+	job, err := e.Queue.Get(ctx, recs[0].NextJob)
+	if err != nil || job.Status != core.JobCancelled {
+		t.Fatalf("job: %v %v", job.Status, err)
+	}
+}
+
+// A version whose schedule cannot be worked out is never stored as active,
+// not even for a moment.
+func TestScheduleIsWorkedOutBeforeActive(t *testing.T) {
+	e := purgeEngine(t)
+	ctx := context.Background()
+	bad := "flow: w\nversion: 1.0.0\non:\n  - schedule: {rrule: \"FREQ=DAILY\", jitter: 1w}\nsteps:\n  - id: a\n    uses: platform/notify@1\n    with: { lead: l1 }\n"
+	applied, err := e.Flows.Apply(ctx, core.DefaultTenant, e.Config.Engine, Source{File: "flow.yaml", Data: []byte(bad)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Flows.SetState(ctx, core.DefaultTenant, e.Config.Engine, "w", "", core.FlowActive); err == nil {
+		t.Fatal("activated")
+	}
+	v, err := e.Services.Flows.GetVersion(ctx, core.DefaultTenant, "w", applied.Version.Hash)
+	if err != nil || v.State != core.FlowDraft {
+		t.Fatalf("state %s %v", v.State, err)
+	}
+}
+
+// An operator's test of a service tenant's flow runs with the applied values,
+// a required one without a default too.
+func TestOperatorTestsAFlowWithARequiredValue(t *testing.T) {
+	e := purgeEngine(t)
+	ctx := context.Background()
+	if _, err := e.ProvisionTenant(ctx, "acme"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.SetSecret(ctx, "acme", "brand_key", []byte("k")); err != nil {
+		t.Fatal(err)
+	}
+	applied, err := e.ApplyTemplate(ctx, "acme", "r", "1.0.0", map[string]any{"who": "bob"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := e.TestFlow(ctx, "acme", TestRequest{Flow: "r", Ref: applied.Version.Hash, Caller: e.Config.Engine})
+	if err != nil {
+		t.Fatalf("flow test: %+v %v", got, err)
+	}
+}
+
+const required = "flow: r\nversion: 1.0.0\nx-values: { who: { max_length: 8 } }\nvars: { who: { type: string, required: true } }\nsteps:\n  - id: a\n    uses: platform/notify@1\n    with: { lead: \"{{ vars.who }}\" }\n"

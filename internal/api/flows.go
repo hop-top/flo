@@ -80,8 +80,8 @@ func (s *Server) flowSummary(ctx context.Context, t core.TenantID, name string) 
 	if err != nil {
 		return flowView{}, err //nolint:wrapcheck // *core.Error
 	}
-	out := flowView{Name: name, State: "draft", Latest: viewVersion(vs[0])}
-	shown := vs[0]
+	shown, _ := core.ChooseVersion(vs, "")
+	out := flowView{Name: name, State: "draft", Latest: viewVersion(shown)}
 	live := slices.IndexFunc(vs, func(v core.FlowVersion) bool { return v.State == core.FlowActive })
 	if live < 0 {
 		live = slices.IndexFunc(vs, func(v core.FlowVersion) bool { return v.State == core.FlowPaused })
@@ -158,6 +158,40 @@ func (s *Server) pageFlows(ctx context.Context, r *http.Request, t core.TenantID
 	names = names[:limit]
 	c := base64.RawURLEncoding.EncodeToString([]byte(flowTag + names[limit-1]))
 	return names, &c, nil
+}
+
+type fireView struct {
+	At         time.Time        `json:"at"`
+	RecordedAt time.Time        `json:"recorded_at"`
+	Outcome    core.FireOutcome `json:"outcome"`
+	Reason     string           `json:"reason,omitempty"`
+	Run        core.RunID       `json:"run,omitempty"`
+}
+
+// listFires tells what came of a flow's scheduled fires, newest first: those
+// that started nothing too.
+func (s *Server) listFires(ctx context.Context, r *http.Request, t core.TenantID) (int, any, error) {
+	name := r.PathValue("flow")
+	limit := defaultPage
+	if l := r.URL.Query().Get("limit"); l != "" {
+		n, err := strconv.Atoi(l)
+		if err != nil || n < 1 || n > maxPage {
+			return 0, nil, core.Errorf(core.CodeUsage, "limit: want 1 to %d", maxPage)
+		}
+		limit = n
+	}
+	if _, err := s.eng.Store.VersionsWithoutDocuments(ctx, t, name); err != nil {
+		return 0, nil, err //nolint:wrapcheck // *core.Error
+	}
+	fires, err := s.eng.Services.Triggers.ListFires(ctx, t, name, "", limit)
+	if err != nil {
+		return 0, nil, err //nolint:wrapcheck // *core.Error
+	}
+	out := []fireView{}
+	for _, f := range fires {
+		out = append(out, fireView{At: f.At.UTC(), RecordedAt: f.RecordedAt.UTC(), Outcome: f.Outcome, Reason: f.Reason, Run: f.Run})
+	}
+	return http.StatusOK, map[string]any{"fires": out}, nil
 }
 
 type versionRef struct {

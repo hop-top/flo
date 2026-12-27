@@ -19,6 +19,7 @@ const (
 	DefaultStorageQuota int64 = 2 << 30
 	DefaultStartRate          = 600 // runs an hour
 	DefaultStartBurst         = 100
+	DefaultMaxPayload         = 64 << 10
 )
 
 // filesEvery is how long a measure of a tenant's files is trusted, at least.
@@ -92,7 +93,7 @@ func (e *Engine) meterStart(ctx context.Context, t core.TenantID) error {
 		return err
 	}
 	rate, burst := e.Config.StartRate, e.Config.StartBurst
-	if rate < 0 {
+	if rate < 0 || burst < 0 {
 		return nil
 	}
 	if wait, ok := e.meter.take(t, e.Config.Clock.Now(), rate, burst); !ok {

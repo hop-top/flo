@@ -1,6 +1,7 @@
 package core
 
 import (
+	"slices"
 	"time"
 
 	"hop.top/flo/spec/node"
@@ -50,10 +51,32 @@ type FlowVersion struct {
 	Bundle string `json:"bundle,omitempty"`
 	// Values are what a template was applied with; empty for any other flow.
 	Values map[string]any `json:"values,omitempty"`
+	// Applied orders a service tenant's applies of a flow: the version with
+	// the highest was applied last. 0 for a version applied otherwise.
+	Applied int `json:"applied,omitempty"`
 
 	State       FlowState  `json:"state"`
 	CreatedAt   time.Time  `json:"created_at"`
 	ActivatedAt *time.Time `json:"activated_at,omitempty"`
+}
+
+// ChooseVersion is the version ref names among vs, newest stored first: the
+// bytes of that hash; else, of the versions of that document version (any,
+// for an empty ref), the one applied last, else the newest stored.
+func ChooseVersion(vs []FlowVersion, ref string) (FlowVersion, bool) {
+	if i := slices.IndexFunc(vs, func(v FlowVersion) bool { return v.Hash == ref }); ref != "" && i >= 0 {
+		return vs[i], true
+	}
+	best := -1
+	for i, v := range vs {
+		if (ref == "" || v.Version == ref) && (best < 0 || v.Applied > vs[best].Applied) {
+			best = i
+		}
+	}
+	if best < 0 {
+		return FlowVersion{}, false
+	}
+	return vs[best], true
 }
 
 // Ref returns the version's FlowRef.
