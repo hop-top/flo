@@ -64,7 +64,9 @@ func TestTenantShare(t *testing.T) {
 		return running["acme"] == 10
 	})
 	cancel()
-	<-done
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
 }
 
 // Another tenant's job goes in turn, not behind a backlog queued before it.
@@ -96,7 +98,9 @@ func TestTenantsTakeTurns(t *testing.T) {
 		return len(order) == 21
 	})
 	cancel()
-	<-done
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
 	if at := slices.Index(order, "other"); at > 1 {
 		t.Fatalf("the other tenant's job ran after %d of the backlog", at)
 	}
@@ -143,7 +147,9 @@ func TestLaterTurnAskedWhileRunning(t *testing.T) {
 	<-ran
 	time.Sleep(200 * time.Millisecond)
 	cancel()
-	<-done
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
 	if len(ran) != 0 {
 		t.Fatal("the later turn ran at once")
 	}
