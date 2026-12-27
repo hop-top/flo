@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"sync"
 
 	"hop.top/kit/go/storage/sqldb"
@@ -91,8 +92,12 @@ func (s *Store) Close() error {
 // settings every flo database uses. Writers take the lock when they begin
 // (_txlock=immediate) so a read-then-write transaction never fails with
 // SQLITE_BUSY halfway; busy_timeout waits for the other writer.
-func OpenDB(path string, busyMS int, noSync bool) (*sql.DB, error) {
-	o := sqldb.Options{Path: path + "?_txlock=immediate", BusyTimeout: busyMS}
+func OpenDB(path string, busyMS int, noSync bool, pragmas ...string) (*sql.DB, error) {
+	q := url.Values{"_txlock": {"immediate"}}
+	if len(pragmas) > 0 {
+		q["_pragma"] = pragmas
+	}
+	o := sqldb.Options{Path: path + "?" + q.Encode(), BusyTimeout: busyMS}
 	if noSync {
 		o.Synchronous = "OFF"
 	}
